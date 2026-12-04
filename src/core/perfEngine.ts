@@ -94,6 +94,23 @@ export interface SqlPlanResult {
   indexHints: string[];
 }
 
+/**
+ * Picks an index candidate column from a PostgreSQL plan `Filter` string such as
+ * `(org_id = 42)` or `((status)::text = 'paid'::text)`. Equality predicates are
+ * preferred over range predicates. Returns undefined when the filter only
+ * compares expressions (e.g. `lower(email)`), so no column is invented.
+ */
+export function extractFilterColumn(filter: string): string | undefined {
+  const re = /(?<![:\w])\(?"?([a-z_][a-z0-9_]*)"?\)?(?:::[a-z_ ]+(?:\[\])?)?\s*(=|<>|!=|<=|>=|<|>|~~\*?)/gi;
+  let firstRange: string | undefined;
+  for (const m of filter.matchAll(re)) {
+    const col = m[1];
+    if (m[2] === '=') return col;
+    firstRange ??= col;
+  }
+  return firstRange;
+}
+
 export function parseSqlExplainJson(raw: string): SqlPlanResult {
   const parsed = JSON.parse(raw) as Array<{ Plan: Record<string, unknown> }> | { Plan: Record<string, unknown> };
   const rootPlan = Array.isArray(parsed) ? parsed[0]?.Plan : parsed.Plan;
@@ -118,9 +135,8 @@ export function parseSqlExplainJson(raw: string): SqlPlanResult {
     }
     if (nodeType === 'Seq Scan' && actualRows >= 5000 && relation) {
       const filter = typeof p['Filter'] === 'string' ? p['Filter'] : '';
-      const colMatch = /\(([a-z_][a-z0-9_]*)\s*=/.exec(filter);
-      const col = colMatch?.[1] ?? 'org_id';
-      indexHint = `CREATE INDEX CONCURRENTLY idx_${relation}_${col} ON ${relation} (${col});`;
+      const col = extractFilterColumn(filter);
+      if (col) indexHint = `CREATE INDEX CONCURRENTLY idx_${relation}_${col} ON ${relation} (${col});`;
       warning = warning ?? `Full Sequential Scan reading ${actualRows.toLocaleString()} rows on "${relation}".`;
     }
     if (nodeType === 'Sort' && actualRows >= 10000) {
@@ -312,7 +328,8 @@ export function parseGithubActionsWorkflow(yaml: string): CiStep[] {
   let currentJob = '';
   let cursorSec = 0;
 
-  for (const raw of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const raw = lines[lineIdx];
     if (!raw.trim() || raw.trim().startsWith('#')) continue;
     const indent = raw.search(/\S/);
     const trimmed = raw.trim();
@@ -326,7 +343,12 @@ export function parseGithubActionsWorkflow(yaml: string): CiStep[] {
       continue;
     }
     if (currentJob && (trimmed.startsWith('- run:') || trimmed.startsWith('- name:') || trimmed.startsWith('- uses:'))) {
-      const label = trimmed.replace(/^-\s*(?:run|name|uses):\s*/, '').replace(/^['"]|['"]$/g, '');
+      let label = trimmed.replace(/^-\s*(?:run|name|uses):\s*/, '').replace(/^['"]|['"]$/g, '');
+      if (/^[|>][+-]?$/.test(label)) {
+        // YAML block scalar (`run: |`): use the first line of the script as the label.
+        const firstScriptLine = lines.slice(lineIdx + 1).find((l) => l.trim() && l.search(/\S/) > indent);
+        label = firstScriptLine ? firstScriptLine.trim() : 'run';
+      }
       const isInstall = /npm ci|npm install|cargo build|pip install|docker build/i.test(label);
       const isTest = /test|vitest|pytest|playwright|lint|tsc/i.test(label);
       const dur = isInstall ? 78 : isTest ? 52 : 22;

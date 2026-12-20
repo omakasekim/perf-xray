@@ -48,3 +48,49 @@ describe('perf-xray CI flamegraph, SQL EXPLAIN & benchmark engine', () => {
     expect(steps[1].cacheHit).toBe(false);
   });
 });
+
+describe('SQL index hints use real filter columns', () => {
+  const seqScan = (filter?: string) =>
+    JSON.stringify([
+      {
+        Plan: {
+          'Node Type': 'Seq Scan',
+          'Relation Name': 'orders',
+          ...(filter ? { Filter: filter } : {}),
+          'Plan Rows': 9000,
+          'Actual Rows': 9000,
+          'Total Cost': 1000,
+          'Actual Total Time': 50,
+        },
+      },
+    ]);
+
+  it('reads the column from PostgreSQL cast filters', () => {
+    const plan = parseSqlExplainJson(seqScan("((status)::text = 'paid'::text)"));
+    expect(plan.indexHints).toEqual(['CREATE INDEX CONCURRENTLY idx_orders_status ON orders (status);']);
+  });
+
+  it('prefers an equality column in compound filters', () => {
+    const plan = parseSqlExplainJson(seqScan("((created_at > '2024-01-01'::date) AND (customer_id = 7))"));
+    expect(plan.indexHints).toEqual(['CREATE INDEX CONCURRENTLY idx_orders_customer_id ON orders (customer_id);']);
+  });
+
+  it('does not invent a column when the filter has none (or there is no filter)', () => {
+    for (const filter of [undefined, "(lower((email)::text) = 'a@b.c'::text)"]) {
+      const plan = parseSqlExplainJson(seqScan(filter));
+      expect(plan.indexHints).toEqual([]);
+      expect(plan.nodes[0].warning).toContain('Full Sequential Scan');
+    }
+  });
+});
+
+describe('GitHub Actions multi-line run blocks', () => {
+  it('labels `run: |` steps with their first command and classifies them', () => {
+    const steps = parseGithubActionsWorkflow(
+      ['jobs:', '  build:', '    steps:', '      - run: |', '          npm ci', '          npm run build', '      - run: >-', '          npx vitest run'].join('\n'),
+    );
+    expect(steps.map((s) => s.name)).toEqual(['npm ci', 'npx vitest run']);
+    expect(steps[0].cacheHit).toBe(false);
+    expect(steps[1].parallelizable).toBe(true);
+  });
+});

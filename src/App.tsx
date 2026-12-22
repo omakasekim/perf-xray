@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { BenchImportError, formatMs, pairBenchmarks, parseBenchmarkResults, type BenchFormat } from './core/benchImport.ts';
 import {
   AlertTriangle,
   BarChart3,
@@ -10,6 +11,7 @@ import {
   Flame,
   Gauge,
   Sparkles,
+  Upload,
   X,
   Zap,
 } from 'lucide-react';
@@ -22,6 +24,7 @@ import {
   parseGithubActionsWorkflow,
   parseSqlExplainJson,
   SQL_EXPLAIN_PRESETS,
+  type BenchmarkMetric,
   type CiStep,
 } from './core/perfEngine.ts';
 
@@ -47,6 +50,48 @@ export function App() {
   // Mode C: Benchmark Comparator
   const [thresholdPct, setThresholdPct] = useState(10);
   const [copiedPrComment, setCopiedPrComment] = useState(false);
+  const [benchItems, setBenchItems] = useState<BenchmarkMetric[]>(DEMO_BENCHMARKS);
+  const [benchApprox, setBenchApprox] = useState<boolean[]>([]);
+  const [benchSource, setBenchSource] = useState<null | { base: BenchFormat; cand: BenchFormat; unmatched: string[] }>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState({ base: '', cand: '' });
+  const [importError, setImportError] = useState<string | null>(null);
+  const throughputUnit = benchSource ? 'ops/s' : 'req/s';
+
+  const runImport = () => {
+    let side: 'baseline' | 'candidate' = 'baseline';
+    try {
+      const base = parseBenchmarkResults(importText.base);
+      side = 'candidate';
+      const cand = parseBenchmarkResults(importText.cand);
+      const pair = pairBenchmarks(base.items, cand.items);
+      setBenchItems(pair.metrics);
+      setBenchApprox(pair.approx);
+      setBenchSource({ base: base.format, cand: cand.format, unmatched: [...pair.unmatchedBase.map((n) => `${n} (baseline only)`), ...pair.unmatchedCand.map((n) => `${n} (candidate only)`)] });
+      setImportError(null);
+      setImportOpen(false);
+    } catch (e) {
+      if (!(e instanceof BenchImportError)) throw e;
+      setImportError(e.message.startsWith('No benchmark names match') ? e.message : `${side === 'baseline' ? 'Baseline' : 'Candidate'}: ${e.message}`);
+    }
+  };
+
+  const loadImportFile = async (which: 'base' | 'cand', file: File | undefined) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setImportText((t) => ({ ...t, [which]: text }));
+    } catch {
+      setImportError(`Could not read ${file.name}.`);
+    }
+  };
+
+  const resetBenchmarks = () => {
+    setBenchItems(DEMO_BENCHMARKS);
+    setBenchApprox([]);
+    setBenchSource(null);
+    setImportError(null);
+  };
 
   const ciPreset = CI_PRESETS.find((p) => p.id === ciPresetId) ?? CI_PRESETS[0];
   const ciAnalysis = useMemo(
@@ -63,25 +108,26 @@ export function App() {
     }
   }, [sqlRaw]);
 
-  const benchResults = useMemo(() => evaluateBenchmarks(DEMO_BENCHMARKS, thresholdPct), [thresholdPct]);
+  const benchResults = useMemo(() => evaluateBenchmarks(benchItems, thresholdPct), [benchItems, thresholdPct]);
 
+  const xmlEscape = (v: string) => v.replace(/[<>&"']/g, (c) => `&#${c.charCodeAt(0)};`);
   const buildBenchmarkSvg = () => {
     const w = 780;
     const rowH = 68;
-    const h = 76 + DEMO_BENCHMARKS.length * rowH;
-    const maxP99 = Math.max(10, ...DEMO_BENCHMARKS.flatMap((b) => [b.baseP99, b.candP99]));
-    const rows = DEMO_BENCHMARKS.map((b, i) => {
+    const h = 76 + benchItems.length * rowH;
+    const maxP99 = Math.max(1e-12, ...benchItems.flatMap((b) => [b.baseP99, b.candP99]));
+    const rows = benchItems.map((b, i) => {
       const y = 58 + i * rowH;
       const bw = Math.max(16, (b.baseP99 / maxP99) * 440);
       const cw = Math.max(16, (b.candP99 / maxP99) * 440);
       const cmp = benchResults[i];
       const cFill = cmp.regressed ? '#f43f5e' : '#10b981';
       return `<g transform="translate(24,${y})">
-        <text x="0" y="14" fill="#e2e8f0" font-family="monospace" font-size="12" font-weight="700">${b.name}</text>
+        <text x="0" y="14" fill="#e2e8f0" font-family="monospace" font-size="12" font-weight="700">${xmlEscape(b.name)}</text>
         <rect x="0" y="22" width="${bw.toFixed(1)}" height="12" rx="4" fill="#475569" />
-        <text x="${(bw + 8).toFixed(1)}" y="32" fill="#94a3b8" font-family="monospace" font-size="10">Base p99: ${b.baseP99}ms</text>
+        <text x="${(bw + 8).toFixed(1)}" y="32" fill="#94a3b8" font-family="monospace" font-size="10">Base p99: ${formatMs(b.baseP99)}</text>
         <rect x="0" y="38" width="${cw.toFixed(1)}" height="12" rx="4" fill="${cFill}" />
-        <text x="${(cw + 8).toFixed(1)}" y="48" fill="${cFill}" font-family="monospace" font-size="10">Cand p99: ${b.candP99}ms (${cmp.p99DeltaPct > 0 ? '+' : ''}${cmp.p99DeltaPct}% · ${cmp.rpsSpeedup}x RPS)</text>
+        <text x="${(cw + 8).toFixed(1)}" y="48" fill="${cFill}" font-family="monospace" font-size="10">Cand p99: ${formatMs(b.candP99)} (${cmp.p99DeltaPct > 0 ? '+' : ''}${cmp.p99DeltaPct}% · ${cmp.rpsSpeedup}x ${throughputUnit === 'req/s' ? 'RPS' : 'ops/s'})</text>
       </g>`;
     }).join('\n');
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
@@ -127,7 +173,7 @@ export function App() {
   };
 
   const exportJson = () => {
-    const data = mode === 'ci' ? ciAnalysis : mode === 'sql' ? sqlPlan : { thresholdPct, benchmarks: DEMO_BENCHMARKS, results: benchResults };
+    const data = mode === 'ci' ? ciAnalysis : mode === 'sql' ? sqlPlan : { thresholdPct, source: benchSource ?? 'sample', benchmarks: benchItems, results: benchResults };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -551,7 +597,7 @@ export function App() {
                 type="button"
                 onClick={async () => {
                   try {
-                    await navigator.clipboard.writeText(formatBenchmarkPrComment(DEMO_BENCHMARKS, benchResults, thresholdPct));
+                    await navigator.clipboard.writeText(formatBenchmarkPrComment(benchItems, benchResults, thresholdPct));
                     setCopiedPrComment(true);
                     setTimeout(() => setCopiedPrComment(false), 1600);
                   } catch {}
@@ -561,14 +607,87 @@ export function App() {
                 {copiedPrComment ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
                 Copy PR Markdown
               </button>
+              <button
+                type="button"
+                onClick={() => setImportOpen((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-[#111827] px-2.5 py-1 font-mono text-[11px] text-amber-300 hover:border-amber-500"
+              >
+                <Upload className="h-3 w-3" /> Import Results
+              </button>
+              {benchSource && (
+                <button
+                  type="button"
+                  onClick={resetBenchmarks}
+                  className="rounded-md border border-slate-700 bg-[#111827] px-2.5 py-1 font-mono text-[11px] text-slate-300 hover:border-slate-500"
+                >
+                  Sample Set
+                </button>
+              )}
             </div>
           </div>
 
+          {benchSource && (
+            <div data-testid="bench-source" className="border-b border-slate-800 bg-[#0B1220] px-4 py-1.5 font-mono text-[11px] text-slate-400">
+              Imported: baseline {benchSource.base}, candidate {benchSource.cand}, {benchItems.length} matched benchmark(s); throughput in ops/s.
+              {benchSource.unmatched.length > 0 && (
+                <span className="text-amber-300"> Not compared: {benchSource.unmatched.slice(0, 6).join(', ')}{benchSource.unmatched.length > 6 ? `, +${benchSource.unmatched.length - 6} more` : ''}.</span>
+              )}
+            </div>
+          )}
+
+          {importOpen && (
+            <div className="border-b border-slate-800 bg-[#111827] px-4 py-3">
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <span className="font-semibold text-amber-300">
+                  Import your own results: hyperfine JSON, <code>go test -bench</code> text, criterion <code>estimates.json</code>, pytest-benchmark JSON, or CSV <code>name,p50,p95,p99[,rps]</code> (ms). Benchmarks are matched by name.
+                </span>
+                <button type="button" aria-label="Close import" onClick={() => setImportOpen(false)} className="text-slate-400"><X className="h-4 w-4" /></button>
+              </div>
+              <div className="grid gap-3 md:grid-cols-2">
+                {(
+                  [
+                    { key: 'base', label: 'Baseline' },
+                    { key: 'cand', label: 'Candidate' },
+                  ] as const
+                ).map(({ key, label }) => (
+                  <div key={key} className="space-y-1">
+                    <div className="flex items-center justify-between font-mono text-[11px] text-slate-300">
+                      <label htmlFor={`bench-${key}`}>{label}</label>
+                      <input
+                        type="file"
+                        aria-label={`${label} file`}
+                        accept=".json,.txt,.csv,.log,text/plain,application/json,text/csv"
+                        onChange={(e) => {
+                          void loadImportFile(key, e.target.files?.[0]);
+                          e.target.value = '';
+                        }}
+                        className="max-w-[60%] text-[10px] text-slate-400 file:mr-2 file:rounded file:border-0 file:bg-slate-700 file:px-2 file:py-0.5 file:text-slate-100"
+                      />
+                    </div>
+                    <textarea
+                      id={`bench-${key}`}
+                      value={importText[key]}
+                      onChange={(e) => setImportText((t) => ({ ...t, [key]: e.target.value }))}
+                      placeholder={key === 'base' ? 'BenchmarkParse-8   100000   1234 ns/op' : 'name,p50,p95,p99,rps\nGET /users,4.1,9.8,14.2,2100'}
+                      className="h-28 w-full rounded-lg border border-slate-700 bg-[#090D16] p-2 font-mono text-xs text-slate-100"
+                    />
+                  </div>
+                ))}
+              </div>
+              <div className="mt-2 flex items-center justify-end gap-3">
+                {importError && <span role="alert" className="font-mono text-[11px] text-rose-300">{importError}</span>}
+                <button type="button" onClick={runImport} className="rounded bg-amber-500 px-3 py-1 text-xs font-semibold text-slate-950">
+                  Compare
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex-1 space-y-4 overflow-y-auto p-5">
             <div className="grid gap-4 lg:grid-cols-2">
-              {DEMO_BENCHMARKS.map((b, i) => {
+              {benchItems.map((b, i) => {
                 const cmp = benchResults[i];
-                const maxMs = Math.max(b.baseP99, b.candP99, 1);
+                const maxMs = Math.max(b.baseP99, b.candP99, 1e-12);
                 return (
                   <div
                     key={b.id}
@@ -581,7 +700,14 @@ export function App() {
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h2 className="font-mono text-sm font-bold text-slate-100">{b.name}</h2>
+                      <h2 className="font-mono text-sm font-bold text-slate-100">
+                        {b.name}
+                        {benchApprox[i] && (
+                          <span title="p95/p99 estimated from mean and standard deviation (the file has no raw timings)" className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-normal text-slate-400">
+                            p95/p99 approx
+                          </span>
+                        )}
+                      </h2>
                       <span
                         className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
                           cmp.regressed
@@ -607,7 +733,7 @@ export function App() {
                           <div className="flex justify-between text-slate-400">
                             <span>{row.label}</span>
                             <span>
-                              base {row.base}ms → <strong className={row.cand > row.base ? 'text-rose-300' : 'text-emerald-300'}>{row.cand}ms</strong>
+                              base {formatMs(row.base)} → <strong className={row.cand > row.base ? 'text-rose-300' : 'text-emerald-300'}>{formatMs(row.cand)}</strong>
                             </span>
                           </div>
                           <div className="space-y-1">
@@ -626,7 +752,7 @@ export function App() {
                     </div>
 
                     <div className="mt-3 flex items-center justify-between border-t border-slate-800 pt-2.5 font-mono text-xs text-slate-300">
-                      <span>Throughput: {b.baseRps.toLocaleString()} → <strong className="text-sky-300">{b.candRps.toLocaleString()} req/s</strong></span>
+                      <span>Throughput: {b.baseRps.toLocaleString()} → <strong className="text-sky-300">{b.candRps.toLocaleString()} {throughputUnit}</strong></span>
                       <span className="text-amber-300">{cmp.rpsSpeedup}x</span>
                     </div>
                   </div>

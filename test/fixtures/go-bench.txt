@@ -1,0 +1,15 @@
+goos: darwin
+goarch: arm64
+pkg: gob
+cpu: Apple M4
+BenchmarkJoin-10     	   20000	       101.9 ns/op
+BenchmarkJoin-10     	   20000	        88.79 ns/op
+BenchmarkJoin-10     	   20000	        83.08 ns/op
+BenchmarkSplit-10    	   20000	        85.06 ns/op	      80 B/op	       1 allocs/op
+BenchmarkSplit-10    	   20000	        83.39 ns/op	      80 B/op	       1 allocs/op
+BenchmarkSplit-10    	   20000	        82.65 ns/op	      80 B/op	       1 allocs/op
+BenchmarkSub/case_1-10         	   20000	        35.90 ns/op
+BenchmarkSub/case_1-10         	   20000	        36.20 ns/op
+BenchmarkSub/case_1-10         	   20000	        47.56 ns/op
+PASS
+ok  	gob	0.294s

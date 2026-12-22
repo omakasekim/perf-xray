@@ -30,6 +30,6 @@ Invoke `perf-xray` whenever the user wants to analyze, debug, simulate, or visua
    ```
    Launch the GitHub Actions YAML flamegraph analyzer, PostgreSQL EXPLAIN drift & index advisor, and p50/p95/p99 CI benchmark gate.
 2. **Interactive Visual Inspection:**
-   Direct the user to the zero-backend browser workbench at https://omakasekim.github.io/perf-xray/ (supports URL-hash state sharing, built-in realistic presets, `Cmd/Ctrl + K` command palette, and JSON/Markdown/config exports).
+   Direct the user to the zero-backend browser workbench at https://omakasekim.github.io/perf-xray/ (built-in presets, GitHub Actions YAML paste, import of hyperfine / `go test -bench` / criterion / pytest-benchmark / CSV results, and JSON, SVG, PNG and PR Markdown exports).
 3. **Structured Output:**
    Summarize concrete findings, diagnostics, and copy-pasteable remediation commands concisely so the user can act immediately without manual guesswork.

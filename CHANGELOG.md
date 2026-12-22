@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.0 - 2026-12-22
+
+### Added
+- Benchmark Arena: **Import Results** compares your own baseline and candidate runs instead of only the built-in sample set. Formats: hyperfine JSON (1.x `times` and 2.x `measurements`), `go test -bench` text (pooled `-count` runs), criterion `estimates.json`, pytest-benchmark JSON, and CSV `name,p50,p95,p99[,rps]`. Format is detected automatically; input is validated strictly with field paths or line numbers in every error; unmatched names are listed; p95/p99 estimated from summary statistics are marked "approx". Limits: 64 MB, 1,000 benchmarks per file. Tested on real hyperfine 2.0, Go 1.x, criterion 0.5 and pytest-benchmark output.
+- Times display with a unit that fits (ns, µs, ms, s) in cards, the SVG/PNG chart and PR Markdown; the built-in sample set renders as before.
+
+### Changed
+- "Simulate Cache + Parallel Wins" was a single-chain heuristic (shift later steps by the time saved on critical steps, start parallelizable steps 35% earlier). It is now a recomputation over the pipeline's dependency DAG: every step has `deps`; the Actions importer builds them from `needs:` (a needed job without steps passes its own needs through), and the presets declare theirs. Cache misses get their warm time, parallelizable checks stop waiting for each other, and start times, wall time and the critical path are recomputed. Monorepo preset: 436 s -> 289 s (-147 s), critical path 289 s.
+
+### Fixed
+- p99 delta and throughput speedup clamped the baseline to at least 0.01 ms and 1 op/s, which broke nanosecond-scale and slower-than-1-op/s benchmarks. Only zero is guarded now.
+- Benchmark names are escaped in the exported SVG and the PR Markdown table (`|`, backticks, newlines).
+
 ## 1.1.0 - 2026-12-22
 
 ### Fixed

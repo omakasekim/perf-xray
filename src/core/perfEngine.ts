@@ -1,3 +1,5 @@
+import { formatMs } from './benchImport.ts';
+
 export interface CiStep {
   id: string;
   stage: string;
@@ -6,6 +8,8 @@ export interface CiStep {
   durationSec: number;
   cacheHit: boolean;
   criticalPath: boolean;
+  /** Ids of the steps that must finish before this one starts (the pipeline's dependency DAG). */
+  deps: string[];
   parallelizable?: boolean;
   optimizationHint?: string;
 }
@@ -16,22 +20,95 @@ export interface CiPipelinePreset {
   steps: CiStep[];
 }
 
-export function analyzeCiPipeline(steps: CiStep[], applyOptimizations = false) {
-  let cumulativeShift = 0;
-  const adjusted = steps.map((s) => {
-    if (!applyOptimizations) return s;
-    const origDur = s.durationSec;
-    let durationSec = origDur;
-    if (!s.cacheHit) durationSec = Math.max(8, Math.round(origDur * 0.35));
-    const startSec = Math.max(0, s.parallelizable ? Math.round((s.startSec - cumulativeShift) * 0.65) : s.startSec - cumulativeShift);
-    if (s.criticalPath) {
-      cumulativeShift += Math.max(0, origDur - durationSec);
-    }
-    return { ...s, startSec, durationSec, cacheHit: true };
-  });
+/** Duration a cache-miss step is assumed to take once its cache is warm: 35% of the cold time, at least 8 s. */
+export const warmCacheSec = (coldSec: number) => Math.max(8, Math.round(coldSec * 0.35));
 
-  const totalWallSec = Math.max(1, ...adjusted.map((s) => s.startSec + s.durationSec));
-  const rawWallSec = Math.max(1, ...steps.map((s) => s.startSec + s.durationSec));
+/**
+ * Schedules steps over their dependency DAG: each step starts when every step in `deps` has finished
+ * (unknown ids and cycles are ignored). The critical path is traced back from the step that ends last,
+ * through the dependency that finished last at each hop.
+ */
+export function scheduleCiDag(steps: CiStep[], depsOf: (s: CiStep) => string[] = (s) => s.deps): CiStep[] {
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const start = new Map<string, number>();
+  const via = new Map<string, string | null>();
+  const visiting = new Set<string>();
+  const endOf = (id: string): number => {
+    const s = byId.get(id)!;
+    if (!start.has(id)) {
+      visiting.add(id);
+      let t = 0;
+      let from: string | null = null;
+      for (const d of depsOf(s)) {
+        if (!byId.has(d) || visiting.has(d)) continue;
+        const e = endOf(d);
+        if (e > t) {
+          t = e;
+          from = d;
+        }
+      }
+      visiting.delete(id);
+      start.set(id, t);
+      via.set(id, from);
+    }
+    return start.get(id)! + s.durationSec;
+  };
+  let last: string | null = null;
+  let lastEnd = -1;
+  for (const s of steps) {
+    const e = endOf(s.id);
+    if (e > lastEnd) {
+      lastEnd = e;
+      last = s.id;
+    }
+  }
+  const critical = new Set<string>();
+  for (let cur = last; cur && !critical.has(cur); cur = via.get(cur) ?? null) critical.add(cur);
+  return steps.map((s) => ({ ...s, startSec: start.get(s.id) ?? 0, criticalPath: critical.has(s.id) }));
+}
+
+/**
+ * Dependencies after the "parallel" optimization: checks marked `parallelizable` (tests, lint, type
+ * checks) stop waiting for one another and start as soon as the non-parallelizable work they sit behind
+ * (checkout, install, build) is done, as if each ran in its own job. A non-parallelizable step still
+ * waits for every check in the run of checks right before it.
+ */
+export function parallelDeps(steps: CiStep[]): (s: CiStep) => string[] {
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const hoist = (ids: string[], seen: Set<string>): string[] =>
+    ids.flatMap((d) => {
+      const dep = byId.get(d);
+      if (!dep || seen.has(d)) return dep ? [] : [d];
+      seen.add(d);
+      return dep.parallelizable ? hoist(dep.deps, seen) : [d];
+    });
+  const collect = (ids: string[], seen: Set<string>): string[] =>
+    ids.flatMap((d) => {
+      const dep = byId.get(d);
+      if (!dep || seen.has(d)) return dep ? [] : [d];
+      seen.add(d);
+      return dep.parallelizable ? [d, ...collect(dep.deps, seen)] : [d];
+    });
+  return (s) => [...new Set(s.parallelizable ? hoist(s.deps, new Set()) : collect(s.deps, new Set()))];
+}
+
+/**
+ * Analyzes a pipeline. With `applyOptimizations`, every cache-miss step gets its warm-cache duration
+ * and independent checks run in parallel (see `parallelDeps`); the schedule and critical path are then
+ * recomputed over the dependency DAG.
+ */
+export function analyzeCiPipeline(steps: CiStep[], applyOptimizations = false) {
+  const raw = scheduleCiDag(steps);
+  const adjusted = applyOptimizations
+    ? scheduleCiDag(
+        steps.map((s) => (s.cacheHit ? s : { ...s, durationSec: Math.min(s.durationSec, warmCacheSec(s.durationSec)), cacheHit: true })),
+        parallelDeps(steps),
+      )
+    : raw;
+
+  const wall = (list: CiStep[]) => Math.max(1, ...list.map((s) => s.startSec + s.durationSec));
+  const totalWallSec = wall(adjusted);
+  const rawWallSec = wall(raw);
   const cacheMisses = steps.filter((s) => !s.cacheHit).length;
   const criticalSec = adjusted.filter((s) => s.criticalPath).reduce((a, s) => a + s.durationSec, 0);
 
@@ -50,24 +127,24 @@ export const CI_PRESETS: CiPipelinePreset[] = [
     id: 'monorepo-ci',
     name: 'Monorepo Fullstack CI',
     steps: [
-      { id: 'c1', stage: 'Setup', name: 'Checkout + Setup Node', startSec: 0, durationSec: 18, cacheHit: true, criticalPath: true },
-      { id: 'c2', stage: 'Install', name: 'npm ci (lockfile cache miss)', startSec: 18, durationSec: 94, cacheHit: false, criticalPath: true, optimizationHint: 'Enable npm/pnpm store caching keyed on lockfile hash (~62s saved).' },
-      { id: 'c3', stage: 'Verify', name: 'TypeScript tsc --noEmit', startSec: 112, durationSec: 46, cacheHit: true, criticalPath: false, parallelizable: true },
-      { id: 'c4', stage: 'Verify', name: 'Vitest Unit + Integration Suite', startSec: 112, durationSec: 78, cacheHit: true, criticalPath: true, optimizationHint: 'Shard Vitest across 4 runners (--shard=1/4) to cut wall time by 65%.' },
-      { id: 'c5', stage: 'Build', name: 'Docker Multi-Stage Image Build', startSec: 190, durationSec: 132, cacheHit: false, criticalPath: true, optimizationHint: 'Mount BuildKit cache (type=cache) & separate deps layer.' },
-      { id: 'c6', stage: 'E2E', name: 'Playwright Chromium Smoke', startSec: 322, durationSec: 88, cacheHit: true, criticalPath: true, parallelizable: true, optimizationHint: 'Run against preview artifact in parallel with Docker push.' },
-      { id: 'c7', stage: 'Deploy', name: 'Upload & Deploy Pages', startSec: 410, durationSec: 26, cacheHit: true, criticalPath: true },
+      { id: 'c1', deps: [], stage: 'Setup', name: 'Checkout + Setup Node', startSec: 0, durationSec: 18, cacheHit: true, criticalPath: true },
+      { id: 'c2', deps: ['c1'], stage: 'Install', name: 'npm ci (lockfile cache miss)', startSec: 18, durationSec: 94, cacheHit: false, criticalPath: true, optimizationHint: 'Enable npm/pnpm store caching keyed on lockfile hash (~62s saved).' },
+      { id: 'c3', deps: ['c2'], stage: 'Verify', name: 'TypeScript tsc --noEmit', startSec: 112, durationSec: 46, cacheHit: true, criticalPath: false, parallelizable: true },
+      { id: 'c4', deps: ['c2'], stage: 'Verify', name: 'Vitest Unit + Integration Suite', startSec: 112, durationSec: 78, cacheHit: true, criticalPath: true, optimizationHint: 'Shard Vitest across 4 runners (--shard=1/4) to cut wall time by 65%.' },
+      { id: 'c5', deps: ['c3', 'c4'], stage: 'Build', name: 'Docker Multi-Stage Image Build', startSec: 190, durationSec: 132, cacheHit: false, criticalPath: true, optimizationHint: 'Mount BuildKit cache (type=cache) & separate deps layer.' },
+      { id: 'c6', deps: ['c5'], stage: 'E2E', name: 'Playwright Chromium Smoke', startSec: 322, durationSec: 88, cacheHit: true, criticalPath: true, parallelizable: true, optimizationHint: 'Run against preview artifact in parallel with Docker push.' },
+      { id: 'c7', deps: ['c6'], stage: 'Deploy', name: 'Upload & Deploy Pages', startSec: 410, durationSec: 26, cacheHit: true, criticalPath: true },
     ],
   },
   {
     id: 'rust-wasm',
     name: 'Rust + WASM Release Pipeline',
     steps: [
-      { id: 'r1', stage: 'Setup', name: 'Rustup + wasm32 Target', startSec: 0, durationSec: 24, cacheHit: true, criticalPath: true },
-      { id: 'r2', stage: 'Compile', name: 'cargo build --release (cold sccache)', startSec: 24, durationSec: 168, cacheHit: false, criticalPath: true, optimizationHint: 'Enable Swatinem/rust-cache or sccache to cut cold build to ~45s.' },
-      { id: 'r3', stage: 'Test', name: 'cargo nextest run', startSec: 192, durationSec: 52, cacheHit: true, criticalPath: true },
-      { id: 'r4', stage: 'WASM', name: 'wasm-opt -O3 + gzip', startSec: 192, durationSec: 34, cacheHit: true, criticalPath: false, parallelizable: true },
-      { id: 'r5', stage: 'Publish', name: 'Sign Checksums & Release', startSec: 244, durationSec: 20, cacheHit: true, criticalPath: true },
+      { id: 'r1', deps: [], stage: 'Setup', name: 'Rustup + wasm32 Target', startSec: 0, durationSec: 24, cacheHit: true, criticalPath: true },
+      { id: 'r2', deps: ['r1'], stage: 'Compile', name: 'cargo build --release (cold sccache)', startSec: 24, durationSec: 168, cacheHit: false, criticalPath: true, optimizationHint: 'Enable Swatinem/rust-cache or sccache to cut cold build to ~45s.' },
+      { id: 'r3', deps: ['r2'], stage: 'Test', name: 'cargo nextest run', startSec: 192, durationSec: 52, cacheHit: true, criticalPath: true },
+      { id: 'r4', deps: ['r2'], stage: 'WASM', name: 'wasm-opt -O3 + gzip', startSec: 192, durationSec: 34, cacheHit: true, criticalPath: false, parallelizable: true },
+      { id: 'r5', deps: ['r3', 'r4'], stage: 'Publish', name: 'Sign Checksums & Release', startSec: 244, durationSec: 20, cacheHit: true, criticalPath: true },
     ],
   },
 ];
@@ -306,8 +383,9 @@ export interface BenchmarkComparison {
 
 export function evaluateBenchmarks(items: BenchmarkMetric[], regressionThresholdPct = 10): BenchmarkComparison[] {
   return items.map((b) => {
-    const p99DeltaPct = Number((((b.candP99 - b.baseP99) / Math.max(0.01, b.baseP99)) * 100).toFixed(1));
-    const rpsSpeedup = Number((b.candRps / Math.max(1, b.baseRps)).toFixed(2));
+    // Imported results can be nanosecond-scale or below 1 op/s, so only guard against zero.
+    const p99DeltaPct = Number((((b.candP99 - b.baseP99) / Math.max(1e-12, b.baseP99)) * 100).toFixed(1));
+    const rpsSpeedup = Number((b.candRps / Math.max(1e-12, b.baseRps)).toFixed(2));
     return {
       id: b.id,
       name: b.name,
@@ -419,56 +497,55 @@ export function parseGithubActionsWorkflow(yaml: string): CiStep[] {
     const isTest = /test|vitest|pytest|playwright|lint|tsc/i.test(text);
     return { isInstall, isTest, dur: isInstall ? 78 : isTest ? 52 : 22 };
   };
-  const jobDuration = (j: WorkflowJob) => j.steps.reduce((sum, s) => sum + (s.label ? durOf(s.text).dur : 0), 0);
-  const start = new Map<string, number>();
-  const via = new Map<string, string | null>();
+  // Needs that are kept (unknown and cycle-closing needs are dropped), resolved depth-first.
+  const needsOf = new Map<string, string[]>();
   const visiting = new Set<string>();
-  const endOf = (name: string): number => {
-    const j = byName.get(name)!;
-    if (!start.has(name)) {
-      visiting.add(name);
-      let s = 0;
-      let from: string | null = null;
-      for (const need of j.needs) {
-        if (!byName.has(need) || visiting.has(need)) continue;
-        const e = endOf(need);
-        if (e > s) {
-          s = e;
-          from = need;
-        }
-      }
-      visiting.delete(name);
-      start.set(name, s);
-      via.set(name, from);
+  const resolve = (name: string) => {
+    if (needsOf.has(name)) return;
+    visiting.add(name);
+    const kept: string[] = [];
+    for (const need of byName.get(name)!.needs) {
+      if (!byName.has(need) || visiting.has(need) || kept.includes(need)) continue;
+      resolve(need);
+      kept.push(need);
     }
-    return start.get(name)! + jobDuration(j);
+    visiting.delete(name);
+    needsOf.set(name, kept);
   };
-  let lastJob: string | null = null;
-  let lastEnd = -1;
-  for (const j of jobs) {
-    const e = endOf(j.name);
-    if (e > lastEnd) {
-      lastEnd = e;
-      lastJob = j.name;
-    }
-  }
-  const critical = new Set<string>();
-  for (let cur = lastJob; cur && !critical.has(cur); cur = via.get(cur) ?? null) critical.add(cur);
+  for (const j of jobs) resolve(j.name);
 
+  // Step-level DAG: steps of a job run in order; a job's first step waits for the last step of each
+  // job it needs (a needed job without steps passes its own needs through).
   const steps: CiStep[] = [];
-  for (const j of jobs) {
-    let cursorSec = start.get(j.name) ?? 0;
+  const lastStepIds = new Map<string, string[]>();
+  const tailOf = (name: string): string[] => lastStepIds.get(name) ?? [];
+  const order: string[] = [];
+  const placed = new Set<string>();
+  const place = (name: string) => {
+    if (placed.has(name)) return;
+    placed.add(name);
+    for (const n of needsOf.get(name)!) place(n);
+    order.push(name);
+  };
+  for (const j of jobs) place(j.name);
+  const built = new Map<string, CiStep[]>();
+  for (const name of order) {
+    const j = byName.get(name)!;
+    let prev = [...new Set(needsOf.get(name)!.flatMap(tailOf))];
+    const list: CiStep[] = [];
     for (const s of j.steps) {
       if (!s.label) continue;
       const { isInstall, isTest, dur } = durOf(s.text);
-      steps.push({
-        id: `gh_${steps.length}`,
+      const id = `gh_${name}_${list.length}`;
+      list.push({
+        id,
+        deps: prev,
         stage: j.name,
         name: s.label.slice(0, 48),
-        startSec: cursorSec,
+        startSec: 0,
         durationSec: dur,
         cacheHit: !isInstall,
-        criticalPath: critical.has(j.name),
+        criticalPath: false,
         parallelizable: isTest,
         optimizationHint: isInstall
           ? 'Enable dependency/layer caching for faster cold starts.'
@@ -476,10 +553,16 @@ export function parseGithubActionsWorkflow(yaml: string): CiStep[] {
             ? 'Candidate for matrix runner sharding.'
             : undefined,
       });
-      cursorSec += dur;
+      prev = [id];
     }
+    lastStepIds.set(name, prev);
+    built.set(name, list);
   }
-  return steps;
+  for (const j of jobs) steps.push(...built.get(j.name)!);
+  // Ids in document order, then times and the critical path from the DAG.
+  const rename = new Map(steps.map((s, i) => [s.id, `gh_${i}`]));
+  const renamed = steps.map((s) => ({ ...s, id: rename.get(s.id)!, deps: s.deps.map((d) => rename.get(d)!) }));
+  return scheduleCiDag(renamed);
 }
 
 export function formatBenchmarkPrComment(
@@ -497,7 +580,8 @@ export function formatBenchmarkPrComment(
     ...items.map((b, i) => {
       const r = results[i];
       const status = r.regressed ? 'REGRESSION' : r.improved ? 'FASTER' : 'OK';
-      return `| \`${b.name}\` | ${b.baseP99}ms | ${b.candP99}ms | ${r.p99DeltaPct > 0 ? '+' : ''}${r.p99DeltaPct}% | ${r.rpsSpeedup}x | ${status} |`;
+      const name = b.name.replace(/[`|\r\n]/g, (c) => (c === '|' ? '\\|' : c === '`' ? "'" : ' '));
+      return `| \`${name}\` | ${formatMs(b.baseP99)} | ${formatMs(b.candP99)} | ${r.p99DeltaPct > 0 ? '+' : ''}${r.p99DeltaPct}% | ${r.rpsSpeedup}x | ${status} |`;
     }),
   ];
   return lines.join('\n') + '\n';

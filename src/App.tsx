@@ -35,6 +35,7 @@ export function App() {
   const [customCiSteps, setCustomCiSteps] = useState<CiStep[] | null>(null);
   const [yamlOpen, setYamlOpen] = useState(false);
   const [yamlText, setYamlText] = useState('');
+  const [yamlError, setYamlError] = useState<string | null>(null);
   const [applyCiOpt, setApplyCiOpt] = useState(false);
   const [selectedStepId, setSelectedStepId] = useState<string>(CI_PRESETS[0].steps[1].id);
 
@@ -273,11 +274,13 @@ export function App() {
                 placeholder={'jobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm ci\n      - run: npm test\n      - run: npm run build'}
                 className="h-24 w-full rounded-lg border border-slate-700 bg-[#090D16] p-2 font-mono text-xs text-slate-100"
               />
-              <div className="mt-2 flex justify-end">
+              <div className="mt-2 flex items-center justify-end gap-3">
+                {yamlError && <span role="alert" className="font-mono text-[11px] text-rose-300">{yamlError}</span>}
                 <button
                   type="button"
                   onClick={() => {
                     const parsed = parseGithubActionsWorkflow(yamlText);
+                    setYamlError(parsed.length > 0 ? null : 'No steps found: expected a top-level `jobs:` map whose jobs have `steps:`.');
                     if (parsed.length > 0) {
                       setCustomCiSteps(parsed);
                       setSelectedStepId(parsed[0].id);

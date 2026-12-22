@@ -133,11 +133,16 @@ export function parseSqlExplainJson(raw: string): SqlPlanResult {
     if (driftRatio >= 8 || driftRatio <= 0.12) {
       warning = `Row-estimate drift (${planRows.toLocaleString()} est vs ${actualRows.toLocaleString()} actual — ${driftRatio}x). Run ANALYZE ${relation ?? 'table'}.`;
     }
-    if (nodeType === 'Seq Scan' && actualRows >= 5000 && relation) {
+    // "Actual Rows" is per loop and counts only rows that passed the filter; a selective
+    // filter on a big table (few rows out, millions removed) is the classic missing index.
+    const loops = Math.max(1, Number(p['Actual Loops'] ?? 1) || 1);
+    const removed = Math.max(0, Number(p['Rows Removed by Filter'] ?? 0) || 0);
+    const rowsScanned = Math.round((Math.max(0, actualRows || 0) + removed) * loops);
+    if (nodeType === 'Seq Scan' && rowsScanned >= 5000 && relation) {
       const filter = typeof p['Filter'] === 'string' ? p['Filter'] : '';
       const col = extractFilterColumn(filter);
       if (col) indexHint = `CREATE INDEX CONCURRENTLY idx_${relation}_${col} ON ${relation} (${col});`;
-      warning = warning ?? `Full Sequential Scan reading ${actualRows.toLocaleString()} rows on "${relation}".`;
+      warning = warning ?? `Full Sequential Scan reading ${rowsScanned.toLocaleString()} rows on "${relation}".`;
     }
     if (nodeType === 'Sort' && actualRows >= 10000) {
       warning = warning ?? `Large in-memory/disk Sort (${actualRows.toLocaleString()} rows) — consider composite ORDER BY index.`;
@@ -321,45 +326,149 @@ export const DEMO_BENCHMARKS: BenchmarkMetric[] = [
   { id: 'b4', name: 'WASM Lockfile Graph Parser', baseP50: 8.1, baseP95: 14.5, baseP99: 21.0, baseRps: 2150, candP50: 4.4, candP95: 8.2, candP99: 11.6, candRps: 4120 },
 ];
 
+interface WorkflowJob {
+  name: string;
+  needs: string[];
+  steps: Array<{ label: string; text: string }>;
+}
+
+function parseNeedsValue(value: string): string[] {
+  const v = value.trim().replace(/^\[|\]$/g, '');
+  return v
+    .replace(/[\[\]]/g, ',')
+    .split(',')
+    .map((x) => x.trim().replace(/^['"]|['"]$/g, ''))
+    .filter(Boolean);
+}
+
+/**
+ * Imports a GitHub Actions workflow as estimated CI steps. Jobs run in parallel unless they
+ * declare `needs:`, so each job starts when the jobs it needs have finished; steps inside a
+ * job run in order. Step durations are heuristics from the step's name, `run` and `uses`.
+ * Only the longest chain of jobs is marked as the critical path.
+ */
 export function parseGithubActionsWorkflow(yaml: string): CiStep[] {
   const lines = yaml.replace(/\r\n/g, '\n').split('\n');
-  const steps: CiStep[] = [];
+  const jobs: WorkflowJob[] = [];
   let inJobs = false;
-  let currentJob = '';
-  let cursorSec = 0;
+  let job: WorkflowJob | null = null;
+  let stepsIndent = -1;
+  let step: { label: string; text: string; indent: number; keys: Record<string, string> } | null = null;
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const raw = lines[lineIdx];
     if (!raw.trim() || raw.trim().startsWith('#')) continue;
     const indent = raw.search(/\S/);
     const trimmed = raw.trim();
+    if (step && indent <= step.indent) step = null;
     if (indent === 0) {
       inJobs = trimmed === 'jobs:';
+      job = null;
       continue;
     }
     if (!inJobs) continue;
     if (indent === 2 && trimmed.endsWith(':')) {
-      currentJob = trimmed.slice(0, -1);
+      job = { name: trimmed.slice(0, -1), needs: [], steps: [] };
+      jobs.push(job);
+      stepsIndent = -1;
+      step = null;
       continue;
     }
-    if (currentJob && (trimmed.startsWith('- run:') || trimmed.startsWith('- name:') || trimmed.startsWith('- uses:'))) {
-      let label = trimmed.replace(/^-\s*(?:run|name|uses):\s*/, '').replace(/^['"]|['"]$/g, '');
-      if (/^[|>][+-]?$/.test(label)) {
+    if (!job) continue;
+    if (indent === 4 && trimmed.startsWith('needs:')) {
+      // `needs: a`, `needs: [a, b]`, or a block / multi-line flow list on the following lines.
+      let value = trimmed.slice('needs:'.length);
+      while (lineIdx + 1 < lines.length && (!lines[lineIdx + 1].trim() || lines[lineIdx + 1].search(/\S/) > indent)) {
+        value += ` ${lines[++lineIdx].trim().replace(/^-\s+/, ',')}`;
+      }
+      job.needs = parseNeedsValue(value.replace(/#.*$/gm, ''));
+      continue;
+    }
+    if (indent === 4 && trimmed === 'steps:') {
+      stepsIndent = indent;
+      continue;
+    }
+    if (indent <= 4) stepsIndent = -1;
+    if (stepsIndent >= 0 && indent > stepsIndent && trimmed.startsWith('- ') && (!step || indent <= step.indent)) {
+      step = { label: '', text: trimmed, indent, keys: {} };
+      job.steps.push(step);
+    } else if (!step) {
+      continue;
+    } else {
+      step.text += `\n${trimmed}`;
+    }
+    // Keys of the step itself sit right after "- " or two columns in; deeper keys belong to `with:` etc.
+    const keyLine = trimmed.startsWith('- ') && indent === step.indent ? trimmed.slice(2) : indent === step.indent + 2 ? trimmed : null;
+    const key = keyLine ? /^(name|run|uses|id):\s*(.*)$/.exec(keyLine) : null;
+    if (key && !(key[1] in step.keys)) {
+      let value = key[2].replace(/^['"]|['"]$/g, '');
+      if (/^[|>][+-]?$/.test(value)) {
         // YAML block scalar (`run: |`): use the first line of the script as the label.
         const firstScriptLine = lines.slice(lineIdx + 1).find((l) => l.trim() && l.search(/\S/) > indent);
-        label = firstScriptLine ? firstScriptLine.trim() : 'run';
+        value = firstScriptLine ? firstScriptLine.trim() : 'run';
       }
-      const isInstall = /npm ci|npm install|cargo build|pip install|docker build/i.test(label);
-      const isTest = /test|vitest|pytest|playwright|lint|tsc/i.test(label);
-      const dur = isInstall ? 78 : isTest ? 52 : 22;
+      step.keys[key[1]] = value;
+      step.label = step.keys.name ?? step.keys.run ?? step.keys.uses ?? step.keys.id ?? '';
+    }
+  }
+
+  // Schedule jobs: each starts when everything it needs has finished (unknown or cyclic needs are ignored).
+  const byName = new Map(jobs.map((j) => [j.name, j]));
+  const durOf = (text: string) => {
+    const isInstall = /npm ci|npm install|cargo build|pip install|docker build/i.test(text);
+    const isTest = /test|vitest|pytest|playwright|lint|tsc/i.test(text);
+    return { isInstall, isTest, dur: isInstall ? 78 : isTest ? 52 : 22 };
+  };
+  const jobDuration = (j: WorkflowJob) => j.steps.reduce((sum, s) => sum + (s.label ? durOf(s.text).dur : 0), 0);
+  const start = new Map<string, number>();
+  const via = new Map<string, string | null>();
+  const visiting = new Set<string>();
+  const endOf = (name: string): number => {
+    const j = byName.get(name)!;
+    if (!start.has(name)) {
+      visiting.add(name);
+      let s = 0;
+      let from: string | null = null;
+      for (const need of j.needs) {
+        if (!byName.has(need) || visiting.has(need)) continue;
+        const e = endOf(need);
+        if (e > s) {
+          s = e;
+          from = need;
+        }
+      }
+      visiting.delete(name);
+      start.set(name, s);
+      via.set(name, from);
+    }
+    return start.get(name)! + jobDuration(j);
+  };
+  let lastJob: string | null = null;
+  let lastEnd = -1;
+  for (const j of jobs) {
+    const e = endOf(j.name);
+    if (e > lastEnd) {
+      lastEnd = e;
+      lastJob = j.name;
+    }
+  }
+  const critical = new Set<string>();
+  for (let cur = lastJob; cur && !critical.has(cur); cur = via.get(cur) ?? null) critical.add(cur);
+
+  const steps: CiStep[] = [];
+  for (const j of jobs) {
+    let cursorSec = start.get(j.name) ?? 0;
+    for (const s of j.steps) {
+      if (!s.label) continue;
+      const { isInstall, isTest, dur } = durOf(s.text);
       steps.push({
         id: `gh_${steps.length}`,
-        stage: currentJob,
-        name: label.slice(0, 48),
+        stage: j.name,
+        name: s.label.slice(0, 48),
         startSec: cursorSec,
         durationSec: dur,
         cacheHit: !isInstall,
-        criticalPath: true,
+        criticalPath: critical.has(j.name),
         parallelizable: isTest,
         optimizationHint: isInstall
           ? 'Enable dependency/layer caching for faster cold starts.'

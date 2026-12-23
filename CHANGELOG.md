@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 - 2026-12-24
 
 ### Added
 - `node src/cli/gate.ts <baseline> <candidate> --threshold 10`: the p99 gate for CI, with an exit code.
@@ -8,7 +8,7 @@
 - SQL: `psql` output can be pasted as it is; `Execution Time` and loop counts are shown.
 
 ### Fixed
-- Regression gate compared the rounded change: +10.04% passed a 10% threshold. "0.8x FASTER" could appear when p99 fell but throughput did too.
+- Regression gate compared the rounded change: +10.04% passed a 10% threshold. Imported percentiles were rounded to four digits first, so +9.99% could fail. "0.8x FASTER" could appear when p99 fell but throughput did too.
 - Go results: with GOMAXPROCS=1, or `-cpu 1,2`, different benchmarks such as `size-1024` and `size-2048` were pooled into one distribution.
 - SQL index hints did not quote identifiers: mixed-case names gave a broken statement, and a crafted plan could put its own SQL into the hint. Hints were also given for `lower(email)`, `<>` and `OR` filters, which such an index does not serve.
 - SQL: a plan without ANALYZE showed its estimates as actual rows; nodes that never ran or that LIMIT stopped were reported as bad estimates; small drift ratios were shown as 0x; bar widths ignored loops.

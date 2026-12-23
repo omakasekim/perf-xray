@@ -210,3 +210,12 @@ describe('pairing baseline and candidate', () => {
     expect(formatMs(0.00000075)).toBe('0.75ns');
   });
 });
+
+describe('percentiles on their way to the gate', () => {
+  it('are not rounded: +9.99% passes a 10% threshold and +10.01% does not', () => {
+    const times = Array.from({ length: 200 }, (_, i) => 1 + i / 1000);
+    const sample = (k: number) => parseBenchmarkResults(JSON.stringify({ results: [{ command: 'c', mean: 1.1 * k, times: times.map((x) => x * k) }] })).items;
+    const regressed = (k: number) => evaluateBenchmarks(pairBenchmarks(sample(1), sample(k)).metrics, 10)[0].regressed;
+    expect([regressed(1.0999), regressed(1.1001)]).toEqual([false, true]);
+  });
+});

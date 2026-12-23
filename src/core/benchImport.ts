@@ -350,6 +350,7 @@ export interface BenchPairing {
 /** Below this many timings the 99th percentile is practically the slowest one. */
 const MIN_P99_SAMPLES = 100;
 
+/** For the throughput shown on the page. Percentiles stay exact, because the gate compares them. */
 const round = (v: number) => Number(v.toPrecision(4));
 
 /** Pairs baseline and candidate benchmarks by name into comparator rows. */
@@ -365,13 +366,13 @@ export function pairBenchmarks(base: BenchSample[], cand: BenchSample[]): BenchP
     metrics.push({
       id: `imp_${metrics.length}`,
       name: b.name,
-      baseP50: round(b.p50),
-      baseP95: round(b.p95),
-      baseP99: round(b.p99),
+      baseP50: b.p50,
+      baseP95: b.p95,
+      baseP99: b.p99,
       baseRps: round(b.opsPerSec),
-      candP50: round(c.p50),
-      candP95: round(c.p95),
-      candP99: round(c.p99),
+      candP50: c.p50,
+      candP95: c.p95,
+      candP99: c.p99,
       candRps: round(c.opsPerSec),
       ...(fewest < MIN_P99_SAMPLES ? { fewSamples: fewest } : {}),
     });

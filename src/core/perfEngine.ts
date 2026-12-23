@@ -106,7 +106,7 @@ export function analyzeCiPipeline(steps: CiStep[], applyOptimizations = false) {
       )
     : raw;
 
-  const wall = (list: CiStep[]) => Math.max(1, ...list.map((s) => s.startSec + s.durationSec));
+  const wall = (list: CiStep[]) => list.reduce((max, s) => Math.max(max, s.startSec + s.durationSec), 1);
   const totalWallSec = wall(adjusted);
   const rawWallSec = wall(raw);
   const cacheMisses = steps.filter((s) => !s.cacheHit).length;
@@ -155,10 +155,16 @@ export interface SqlPlanNode {
   nodeType: string;
   relation?: string;
   planRows: number;
-  actualRows: number;
+  /** Rows per loop; null when the plan was made without ANALYZE. */
+  actualRows: number | null;
+  /** How often the node ran (0: never executed). */
+  loops: number;
+  /** Rows over all loops. */
+  totalRows: number | null;
   totalCost: number;
-  actualTimeMs: number;
-  driftRatio: number;
+  /** Time per loop, as PostgreSQL reports it. */
+  actualTimeMs: number | null;
+  driftRatio: number | null;
   warning?: string;
   indexHint?: string;
   depth: number;
@@ -166,7 +172,10 @@ export interface SqlPlanNode {
 
 export interface SqlPlanResult {
   nodes: SqlPlanNode[];
-  totalTimeMs: number;
+  /** False for a plan without ANALYZE: it holds only the planner's estimates. */
+  analyzed: boolean;
+  /** `Execution Time` when the plan has it, else the root node's time; null without ANALYZE. */
+  totalTimeMs: number | null;
   driftAlerts: SqlPlanNode[];
   indexHints: string[];
 }
@@ -174,55 +183,76 @@ export interface SqlPlanResult {
 /**
  * Picks an index candidate column from a PostgreSQL plan `Filter` string such as
  * `(org_id = 42)` or `((status)::text = 'paid'::text)`. Equality predicates are
- * preferred over range predicates. Returns undefined when the filter only
- * compares expressions (e.g. `lower(email)`), so no column is invented.
+ * preferred over range predicates. Returns undefined when a plain index on one
+ * column would not serve the filter: expressions (`lower(email)`), `<>`, or `OR`.
  */
 export function extractFilterColumn(filter: string): string | undefined {
-  const re = /(?<![:\w])\(?"?([a-z_][a-z0-9_]*)"?\)?(?:::[a-z_ ]+(?:\[\])?)?\s*(=|<>|!=|<=|>=|<|>|~~\*?)/gi;
+  if (filter.length > 10_000) return undefined;
+  const bare = filter
+    .replace(/'(?:[^']|'')*'/g, "''")
+    .replace(/::"?[a-z_]\w*"?(?: varying| precision)?(?:\(\d+(?:,\d+)?\))?(?: with(?:out)? time zone)?(?:\[\])*/gi, '');
+  if (/\bOR\b/.test(bare)) return undefined;
+  // A column on its own, or in parentheses that are not a function call; an alias in front is dropped.
+  const re = /(?:(?<![\w"])\((?:\w+\.)?("[^"]+"|[a-z_]\w*)\)|(?<![\w".])(?:\w+\.)?("[^"]+"|[a-z_]\w*))\s?(=|<=|>=|<(?!>)|>|~~(?!\*))/gi;
   let firstRange: string | undefined;
-  for (const m of filter.matchAll(re)) {
-    const col = m[1];
-    if (m[2] === '=') return col;
+  for (const m of bare.matchAll(re)) {
+    const col = (m[1] ?? m[2]).replace(/^"|"$/g, '');
+    if (m[3] === '=') return col;
     firstRange ??= col;
   }
   return firstRange;
 }
 
-export function parseSqlExplainJson(raw: string): SqlPlanResult {
-  const parsed = JSON.parse(raw) as Array<{ Plan: Record<string, unknown> }> | { Plan: Record<string, unknown> };
-  const rootPlan = Array.isArray(parsed) ? parsed[0]?.Plan : parsed.Plan;
-  const nodes: SqlPlanNode[] = [];
-  let seq = 0;
+// Reserved words that people do use as table or column names.
+const RESERVED = new Set(['all', 'analyse', 'analyze', 'array', 'case', 'check', 'column', 'constraint', 'default', 'desc', 'end', 'from', 'grant', 'group', 'in', 'limit', 'not', 'offset', 'on', 'order', 'primary', 'references', 'select', 'table', 'then', 'to', 'union', 'unique', 'user', 'using', 'when', 'where', 'window', 'with']);
 
-  const walk = (p: Record<string, unknown> | undefined, parentId: string | null, depth: number) => {
-    if (!p) return;
-    const id = `q_${seq++}`;
+/** Quotes an SQL identifier unless it is safe bare. Plans are pasted from anywhere, and the hint gets run. */
+const sqlIdent = (name: string) => (/^[a-z_][a-z0-9_]*$/.test(name) && !RESERVED.has(name) ? name : `"${name.replace(/\0/g, '').replace(/"/g, '""')}"`);
+
+/** Takes the JSON out of psql's table layout: a header line, and "+" at the end of each wrapped line. */
+function stripPsqlLayout(raw: string): string {
+  if (!/^\s*QUERY PLAN\s*$/m.test(raw)) return raw;
+  return raw.slice(raw.indexOf('['), raw.lastIndexOf(']') + 1).replace(/[ \t]*\+$/gm, '');
+}
+
+/** Parses `EXPLAIN (ANALYZE, FORMAT JSON)` output. Throws when it is not JSON or has no plan. */
+export function parseSqlExplainJson(raw: string): SqlPlanResult {
+  const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+  const parsed: unknown = JSON.parse(stripPsqlLayout(raw));
+  const top: unknown = Array.isArray(parsed) ? parsed[0] : parsed;
+  if (!isObj(top) || !isObj(top.Plan)) throw new Error('No "Plan" object found.');
+  const rootPlan = top.Plan;
+  const finite = (v: unknown, fallback: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : fallback);
+  const analyzed = typeof rootPlan['Actual Rows'] === 'number' || typeof rootPlan['Actual Loops'] === 'number';
+  const nodes: SqlPlanNode[] = [];
+
+  const walk = (p: Record<string, unknown>, parentId: string | null, depth: number, underLimit: boolean) => {
+    const id = `q_${nodes.length}`;
     const nodeType = String(p['Node Type'] ?? 'Unknown');
     const relation = typeof p['Relation Name'] === 'string' ? p['Relation Name'] : undefined;
-    const planRows = Number(p['Plan Rows'] ?? 1);
-    const actualRows = Number(p['Actual Rows'] ?? planRows);
-    const totalCost = Number(p['Total Cost'] ?? 0);
-    const actualTimeMs = Number(p['Actual Total Time'] ?? 0);
-    const driftRatio = Number((Math.max(actualRows, 1) / Math.max(planRows, 1)).toFixed(1));
+    const planRows = finite(p['Plan Rows'], 1);
+    const loops = finite(p['Actual Loops'], 1);
+    const actualRows = analyzed ? finite(p['Actual Rows'], 0) : null;
+    const totalRows = actualRows === null ? null : Math.round(actualRows * loops);
+    const ratio = actualRows === null || loops === 0 ? null : Math.max(actualRows, 1) / Math.max(planRows, 1);
 
     let warning: string | undefined;
     let indexHint: string | undefined;
-    if (driftRatio >= 8 || driftRatio <= 0.12) {
-      warning = `Row-estimate drift (${planRows.toLocaleString()} est vs ${actualRows.toLocaleString()} actual — ${driftRatio}x). Run ANALYZE ${relation ?? 'table'}.`;
+    // Rows below the estimate are expected where LIMIT stops the scan early.
+    if (ratio !== null && (ratio >= 8 || (ratio <= 0.12 && !underLimit))) {
+      warning = `Row-estimate drift (${planRows.toLocaleString()} est vs ${actualRows!.toLocaleString()} actual — ${Number(ratio.toPrecision(3))}x). Run ANALYZE ${relation ?? 'on the tables below this node'}.`;
     }
     // "Actual Rows" is per loop and counts only rows that passed the filter; a selective
     // filter on a big table (few rows out, millions removed) is the classic missing index.
-    const loops = Math.max(1, Number(p['Actual Loops'] ?? 1) || 1);
-    const removed = Math.max(0, Number(p['Rows Removed by Filter'] ?? 0) || 0);
-    const rowsScanned = Math.round((Math.max(0, actualRows || 0) + removed) * loops);
+    const rowsScanned = Math.round(((actualRows ?? 0) + finite(p['Rows Removed by Filter'], 0)) * loops);
     if (nodeType === 'Seq Scan' && rowsScanned >= 5000 && relation) {
-      const filter = typeof p['Filter'] === 'string' ? p['Filter'] : '';
-      const col = extractFilterColumn(filter);
-      if (col) indexHint = `CREATE INDEX CONCURRENTLY idx_${relation}_${col} ON ${relation} (${col});`;
+      const col = extractFilterColumn(typeof p['Filter'] === 'string' ? p['Filter'] : '');
+      const table = `${typeof p['Schema'] === 'string' ? `${sqlIdent(p['Schema'])}.` : ''}${sqlIdent(relation)}`;
+      if (col) indexHint = `CREATE INDEX CONCURRENTLY ${sqlIdent(`idx_${relation}_${col}`)} ON ${table} (${sqlIdent(col)});`;
       warning = warning ?? `Full Sequential Scan reading ${rowsScanned.toLocaleString()} rows on "${relation}".`;
     }
-    if (nodeType === 'Sort' && actualRows >= 10000) {
-      warning = warning ?? `Large in-memory/disk Sort (${actualRows.toLocaleString()} rows) — consider composite ORDER BY index.`;
+    if (nodeType === 'Sort' && (totalRows ?? 0) >= 10000) {
+      warning = warning ?? `Large in-memory/disk Sort (${totalRows!.toLocaleString()} rows) — consider composite ORDER BY index.`;
     }
 
     nodes.push({
@@ -232,25 +262,28 @@ export function parseSqlExplainJson(raw: string): SqlPlanResult {
       relation,
       planRows,
       actualRows,
-      totalCost,
-      actualTimeMs,
-      driftRatio,
+      loops,
+      totalRows,
+      totalCost: finite(p['Total Cost'], 0),
+      actualTimeMs: analyzed ? finite(p['Actual Total Time'], 0) : null,
+      driftRatio: ratio === null ? null : Number(ratio.toPrecision(3)),
       warning,
       indexHint,
       depth,
     });
 
-    const children = Array.isArray(p['Plans']) ? (p['Plans'] as Record<string, unknown>[]) : [];
-    for (const child of children) walk(child, id, depth + 1);
+    const children = Array.isArray(p['Plans']) ? p['Plans'].filter(isObj) : [];
+    for (const child of children) walk(child, id, depth + 1, underLimit || nodeType === 'Limit');
   };
 
-  walk(rootPlan, null, 0);
+  walk(rootPlan, null, 0, false);
 
   return {
     nodes,
-    totalTimeMs: nodes[0]?.actualTimeMs ?? 0,
+    analyzed,
+    totalTimeMs: analyzed ? finite(top['Execution Time'], nodes[0].actualTimeMs ?? 0) : null,
     driftAlerts: nodes.filter((n) => Boolean(n.warning)),
-    indexHints: nodes.map((n) => n.indexHint).filter((x): x is string => Boolean(x)),
+    indexHints: [...new Set(nodes.map((n) => n.indexHint).filter((x): x is string => Boolean(x)))],
   };
 }
 
@@ -370,6 +403,8 @@ export interface BenchmarkMetric {
   candP95: number;
   candP99: number;
   candRps: number;
+  /** Timings behind the percentiles of the smaller side, when that is too few for a meaningful p99. */
+  fewSamples?: number;
 }
 
 export interface BenchmarkComparison {
@@ -384,15 +419,16 @@ export interface BenchmarkComparison {
 export function evaluateBenchmarks(items: BenchmarkMetric[], regressionThresholdPct = 10): BenchmarkComparison[] {
   return items.map((b) => {
     // Imported results can be nanosecond-scale or below 1 op/s, so only guard against zero.
-    const p99DeltaPct = Number((((b.candP99 - b.baseP99) / Math.max(1e-12, b.baseP99)) * 100).toFixed(1));
+    const exactPct = ((b.candP99 - b.baseP99) / Math.max(1e-12, b.baseP99)) * 100;
+    const p99DeltaPct = Number(exactPct.toFixed(1));
     const rpsSpeedup = Number((b.candRps / Math.max(1e-12, b.baseRps)).toFixed(2));
     return {
       id: b.id,
       name: b.name,
       p99DeltaPct,
       rpsSpeedup,
-      regressed: p99DeltaPct > regressionThresholdPct,
-      improved: p99DeltaPct < -5,
+      regressed: exactPct > regressionThresholdPct,
+      improved: exactPct < -5,
     };
   });
 }
@@ -408,6 +444,8 @@ interface WorkflowJob {
   name: string;
   needs: string[];
   steps: Array<{ label: string; text: string }>;
+  /** The job sets up a dependency or build cache. */
+  cached: boolean;
 }
 
 function parseNeedsValue(value: string): string[] {
@@ -422,80 +460,96 @@ function parseNeedsValue(value: string): string[] {
 /**
  * Imports a GitHub Actions workflow as estimated CI steps. Jobs run in parallel unless they
  * declare `needs:`, so each job starts when the jobs it needs have finished; steps inside a
- * job run in order. Step durations are heuristics from the step's name, `run` and `uses`.
+ * job run in order. Step durations are heuristics from the step's name, `run` and `uses`;
+ * an install in a job without any cache setup counts as a cache miss.
  * Only the longest chain of jobs is marked as the critical path.
  */
 export function parseGithubActionsWorkflow(yaml: string): CiStep[] {
   const lines = yaml.replace(/\r\n/g, '\n').split('\n');
   const jobs: WorkflowJob[] = [];
+  const indentOf = (line: string) => line.search(/\S/);
+  const isBlank = (line: string) => !line.trim() || line.trim().startsWith('#');
+  const withoutComment = (text: string) => text.replace(/\s+#.*$/, '');
   let inJobs = false;
   let job: WorkflowJob | null = null;
-  let stepsIndent = -1;
-  let step: { label: string; text: string; indent: number; keys: Record<string, string> } | null = null;
+  // Indentation of the job names and of the keys inside a job, taken from the first of each.
+  let jobIndent = -1;
+  let keyIndent = -1;
+  let inSteps = false;
+  let step: { label: string; text: string; indent: number; keyCol: number; keys: Record<string, string>; textKey: boolean } | null = null;
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const raw = lines[lineIdx];
-    if (!raw.trim() || raw.trim().startsWith('#')) continue;
-    const indent = raw.search(/\S/);
+    if (isBlank(raw)) continue;
+    const indent = indentOf(raw);
     const trimmed = raw.trim();
     if (step && indent <= step.indent) step = null;
     if (indent === 0) {
-      inJobs = trimmed === 'jobs:';
+      inJobs = withoutComment(trimmed) === 'jobs:';
       job = null;
+      jobIndent = -1;
       continue;
     }
     if (!inJobs) continue;
-    if (indent === 2 && trimmed.endsWith(':')) {
-      job = { name: trimmed.slice(0, -1), needs: [], steps: [] };
+    if (jobIndent < 0) jobIndent = indent;
+    if (indent === jobIndent && withoutComment(trimmed).endsWith(':')) {
+      job = { name: withoutComment(trimmed).slice(0, -1).replace(/^(['"])(.*)\1$/, '$2'), needs: [], steps: [], cached: false };
       jobs.push(job);
-      stepsIndent = -1;
+      keyIndent = -1;
+      inSteps = false;
       step = null;
       continue;
     }
     if (!job) continue;
-    if (indent === 4 && trimmed.startsWith('needs:')) {
-      // `needs: a`, `needs: [a, b]`, or a block / multi-line flow list on the following lines.
-      let value = trimmed.slice('needs:'.length);
-      while (lineIdx + 1 < lines.length && (!lines[lineIdx + 1].trim() || lines[lineIdx + 1].search(/\S/) > indent)) {
-        value += ` ${lines[++lineIdx].trim().replace(/^-\s+/, ',')}`;
+    if (keyIndent < 0) keyIndent = indent;
+    const isItem = trimmed.startsWith('- ');
+    if (indent === keyIndent && !isItem) {
+      inSteps = withoutComment(trimmed) === 'steps:';
+      if (trimmed.startsWith('needs:')) {
+        // `needs: a`, `needs: [a, b]`, or a block / multi-line flow list on the following lines.
+        let value = withoutComment(trimmed.slice('needs:'.length));
+        for (;;) {
+          const next = lines[lineIdx + 1];
+          if (next === undefined || !(isBlank(next) || indentOf(next) > indent || (indentOf(next) === indent && next.trim().startsWith('- ')))) break;
+          lineIdx++;
+          if (!isBlank(next)) value += ` ${withoutComment(next.trim()).replace(/^-\s+/, ',')}`;
+        }
+        job.needs = parseNeedsValue(value);
       }
-      job.needs = parseNeedsValue(value.replace(/#.*$/gm, ''));
       continue;
     }
-    if (indent === 4 && trimmed === 'steps:') {
-      stepsIndent = indent;
-      continue;
-    }
-    if (indent <= 4) stepsIndent = -1;
-    if (stepsIndent >= 0 && indent > stepsIndent && trimmed.startsWith('- ') && (!step || indent <= step.indent)) {
-      step = { label: '', text: trimmed, indent, keys: {} };
+    if (!inSteps) continue;
+    if (isItem && !step) {
+      step = { label: '', text: '', indent, keyCol: indent + trimmed.length - trimmed.slice(1).trimStart().length, keys: {}, textKey: false };
       job.steps.push(step);
-    } else if (!step) {
-      continue;
-    } else {
-      step.text += `\n${trimmed}`;
-    }
-    // Keys of the step itself sit right after "- " or two columns in; deeper keys belong to `with:` etc.
-    const keyLine = trimmed.startsWith('- ') && indent === step.indent ? trimmed.slice(2) : indent === step.indent + 2 ? trimmed : null;
-    const key = keyLine ? /^(name|run|uses|id):\s*(.*)$/.exec(keyLine) : null;
+    } else if (!step) continue;
+    const isStepKey = indent === step.keyCol || (isItem && indent === step.indent);
+    const content = isItem && indent === step.indent ? trimmed.slice(1).trimStart() : trimmed;
+    if (/^uses:\s*['"]?(actions\/cache|swatinem\/rust-cache)\b/i.test(content) || /^cache(-from)?:\s*(?!false\b|''|""|#)\S/.test(content)) job.cached = true;
+    // Only the name, the command and the action say what a step does; `with:` and `env:` values do not.
+    if (isStepKey) step.textKey = /^(name|run|uses):/.test(content);
+    if (step.textKey) step.text += `\n${content}`;
+    const key = isStepKey ? /^(name|run|uses|id):\s*(.*)$/.exec(content) : null;
     if (key && !(key[1] in step.keys)) {
       let value = key[2].replace(/^['"]|['"]$/g, '');
       if (/^[|>][+-]?$/.test(value)) {
         // YAML block scalar (`run: |`): use the first line of the script as the label.
-        const firstScriptLine = lines.slice(lineIdx + 1).find((l) => l.trim() && l.search(/\S/) > indent);
-        value = firstScriptLine ? firstScriptLine.trim() : 'run';
+        let next = lineIdx + 1;
+        while (next < lines.length && !lines[next].trim()) next++;
+        value = next < lines.length && indentOf(lines[next]) > step.indent ? lines[next].trim() : 'run';
       }
       step.keys[key[1]] = value;
       step.label = step.keys.name ?? step.keys.run ?? step.keys.uses ?? step.keys.id ?? '';
     }
   }
+  if (jobs.reduce((n, j) => n + j.steps.length, jobs.length) > 3000) throw new Error('This workflow has more than 3,000 jobs and steps; that is too many to draw.');
 
   // Schedule jobs: each starts when everything it needs has finished (unknown or cyclic needs are ignored).
   const byName = new Map(jobs.map((j) => [j.name, j]));
-  const durOf = (text: string) => {
-    const isInstall = /npm ci|npm install|cargo build|pip install|docker build/i.test(text);
-    const isTest = /test|vitest|pytest|playwright|lint|tsc/i.test(text);
-    return { isInstall, isTest, dur: isInstall ? 78 : isTest ? 52 : 22 };
+  const durOf = (text: string, cached: boolean) => {
+    const isInstall = /\b(npm (ci|install|i)|pnpm (install|i)|yarn install|bun install|cargo build|pip3? install|uv sync|poetry install|bundle install|docker (buildx )?build)\b|docker\/build-push-action/i.test(text);
+    const isTest = /\b(tests?|testing|vitest|pytest|jest|playwright|nextest|(es)?lint|clippy|tsc|type-?check)\b/i.test(text);
+    return { isInstall, isTest, dur: isInstall ? (cached ? warmCacheSec(78) : 78) : isTest ? 52 : 22 };
   };
   // Needs that are kept (unknown and cycle-closing needs are dropped), resolved depth-first.
   const needsOf = new Map<string, string[]>();
@@ -535,7 +589,7 @@ export function parseGithubActionsWorkflow(yaml: string): CiStep[] {
     const list: CiStep[] = [];
     for (const s of j.steps) {
       if (!s.label) continue;
-      const { isInstall, isTest, dur } = durOf(s.text);
+      const { isInstall, isTest, dur } = durOf(s.text, j.cached);
       const id = `gh_${name}_${list.length}`;
       list.push({
         id,
@@ -544,10 +598,10 @@ export function parseGithubActionsWorkflow(yaml: string): CiStep[] {
         name: s.label.slice(0, 48),
         startSec: 0,
         durationSec: dur,
-        cacheHit: !isInstall,
+        cacheHit: !isInstall || j.cached,
         criticalPath: false,
         parallelizable: isTest,
-        optimizationHint: isInstall
+        optimizationHint: isInstall && !j.cached
           ? 'Enable dependency/layer caching for faster cold starts.'
           : isTest
             ? 'Candidate for matrix runner sharding.'
@@ -584,5 +638,41 @@ export function formatBenchmarkPrComment(
       return `| \`${name}\` | ${formatMs(b.baseP99)} | ${formatMs(b.candP99)} | ${r.p99DeltaPct > 0 ? '+' : ''}${r.p99DeltaPct}% | ${r.rpsSpeedup}x | ${status} |`;
     }),
   ];
+  const few = items.filter((b) => b.fewSamples !== undefined);
+  if (few.length > 0) {
+    const n = Math.min(...few.map((b) => b.fewSamples!));
+    lines.push('', `Note: p99 from only ${n} timing${n === 1 ? '' : 's'}${few.length > 1 ? ` (the fewest of ${few.length} benchmarks with under 100)` : ''}; it is close to the slowest run.`);
+  }
   return lines.join('\n') + '\n';
+}
+
+/** Text for SVG: markup is escaped, and characters XML does not allow at all are dropped. */
+// eslint-disable-next-line no-control-regex
+const xmlText = (v: string) => v.replace(/\p{Surrogate}/gu, '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, '').replace(/[<>&"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+/** Bar chart of the comparison as a standalone SVG document. */
+export function buildBenchmarkSvg(items: BenchmarkMetric[], results: BenchmarkComparison[], throughputUnit: string): string {
+  const w = 780;
+  const rowH = 68;
+  const h = 76 + items.length * rowH;
+  const maxP99 = items.reduce((max, b) => Math.max(max, b.baseP99, b.candP99), 1e-12);
+  const rows = items.map((b, i) => {
+    const y = 58 + i * rowH;
+    const bw = Math.max(2, (b.baseP99 / maxP99) * 440);
+    const cw = Math.max(2, (b.candP99 / maxP99) * 440);
+    const cmp = results[i];
+    const cFill = cmp.regressed ? '#f43f5e' : '#10b981';
+    return `<g transform="translate(24,${y})">
+        <text x="0" y="14" fill="#e2e8f0" font-family="monospace" font-size="12" font-weight="700">${xmlText(b.name)}</text>
+        <rect x="0" y="22" width="${bw.toFixed(1)}" height="12" rx="4" fill="#475569" />
+        <text x="${(bw + 8).toFixed(1)}" y="32" fill="#94a3b8" font-family="monospace" font-size="10">Base p99: ${formatMs(b.baseP99)}</text>
+        <rect x="0" y="38" width="${cw.toFixed(1)}" height="12" rx="4" fill="${cFill}" />
+        <text x="${(cw + 8).toFixed(1)}" y="48" fill="${cFill}" font-family="monospace" font-size="10">Cand p99: ${formatMs(b.candP99)} (${cmp.p99DeltaPct > 0 ? '+' : ''}${cmp.p99DeltaPct}% · ${cmp.rpsSpeedup}x ${xmlText(throughputUnit)})</text>
+      </g>`;
+  });
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
+      <rect width="100%" height="100%" fill="#090D16" />
+      <text x="24" y="32" fill="#f8fafc" font-family="sans-serif" font-size="16" font-weight="700">perf-xray — p99 Latency &amp; Throughput Comparison</text>
+      ${rows.join('\n')}
+    </svg>`;
 }

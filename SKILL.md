@@ -27,6 +27,7 @@ Invoke `perf-xray` whenever the user wants to analyze, debug, simulate, or visua
 1. **Local CLI / Companion Execution:**
    ```bash
    npm run dev
+   node src/cli/gate.ts <baseline> <candidate> --threshold 10   # p99 gate, exit code 1 on a regression
    ```
    Launch the GitHub Actions YAML flamegraph analyzer, PostgreSQL EXPLAIN drift & index advisor, and p50/p95/p99 CI benchmark gate.
 2. **Interactive Visual Inspection:**

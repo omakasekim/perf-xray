@@ -15,6 +15,8 @@ export interface BenchSample {
   samples: number;
   /** True when p95/p99 are estimated from mean and standard deviation instead of measured timings. */
   approx: boolean;
+  /** Set when the percentiles were computed here from `samples` timings. */
+  measured?: true;
 }
 
 export interface BenchImport {
@@ -73,6 +75,7 @@ function fromTimings(name: string, timesMs: number[], opsPerSec?: number): Bench
     opsPerSec: opsPerSec ?? 1000 / mean,
     samples: sorted.length,
     approx: false,
+    measured: true,
   };
 }
 
@@ -165,7 +168,8 @@ export function parsePytestBenchmark(json: unknown): BenchSample[] {
   if (!isObj(json) || !Array.isArray(json.benchmarks)) fail('pytest-benchmark JSON needs a top-level "benchmarks" array.');
   const list = (json as { benchmarks: unknown[] }).benchmarks;
   const names = list.map((b, i) => (isObj(b) ? str(b.name, `benchmarks[${i}].name`) : fail(`benchmarks[${i}] must be an object.`)));
-  const dupes = new Set(names.filter((n, i) => names.indexOf(n) !== i));
+  const once = new Set<string>();
+  const dupes = new Set(names.filter((n) => once.size === once.add(n).size));
   const items = list.map((b, i) => {
     const at = `benchmarks[${i}]`;
     const o = b as Record<string, unknown>;
@@ -222,7 +226,9 @@ const GO_LINE = /^(Benchmark\S*)\s+(\d+)\s+(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s+ns\/o
 
 /**
  * `go test -bench` text output. Repeated runs of the same benchmark (`-count=N`) are pooled into
- * one distribution. The `-GOMAXPROCS` suffix (e.g. `-8`) is dropped so runs on different machines match.
+ * one distribution. The `-GOMAXPROCS` suffix (e.g. `-8`) is dropped so runs on different machines match,
+ * but only when every line has the same one: Go leaves it out when GOMAXPROCS is 1, and then a number
+ * at the end belongs to the name (`BenchmarkX/size-1024`); with `-cpu 1,2` the suffixes tell runs apart.
  */
 export function parseGoBench(text: string): BenchSample[] {
   const runs = new Map<string, number[]>();
@@ -234,7 +240,7 @@ export function parseGoBench(text: string): BenchSample[] {
     if (!/\s/.test(line)) return;
     const m = GO_LINE.exec(line);
     if (!m) fail(`Line ${i + 1}: expected "BenchmarkName-N <iterations> <value> ns/op", got "${line.slice(0, 80)}".`);
-    const name = m![1].replace(/-\d+$/, '');
+    const name = m![1];
     const nsPerOp = Number(m![3]);
     if (!(nsPerOp > 0) || !Number.isFinite(nsPerOp)) fail(`Line ${i + 1}: ns/op must be greater than 0.`);
     if (Number(m![2]) <= 0) fail(`Line ${i + 1}: iteration count must be greater than 0.`);
@@ -243,7 +249,9 @@ export function parseGoBench(text: string): BenchSample[] {
     runs.set(name, list);
   });
   if (runs.size === 0) fail('No "BenchmarkXxx  N  T ns/op" lines found in the Go benchmark output.');
-  return uniqueNames([...runs].map(([name, times]) => fromTimings(name, times)), 'go');
+  const suffixes = new Set([...runs.keys()].map((n) => /-\d+$/.exec(n)?.[0] ?? ''));
+  const cut = suffixes.size === 1 ? [...suffixes][0].length : 0;
+  return uniqueNames([...runs].map(([name, times]) => fromTimings(name.slice(0, name.length - cut), times)), 'go');
 }
 
 function splitCsvLine(line: string, lineNo: number): string[] {
@@ -339,6 +347,9 @@ export interface BenchPairing {
   unmatchedCand: string[];
 }
 
+/** Below this many timings the 99th percentile is practically the slowest one. */
+const MIN_P99_SAMPLES = 100;
+
 const round = (v: number) => Number(v.toPrecision(4));
 
 /** Pairs baseline and candidate benchmarks by name into comparator rows. */
@@ -350,6 +361,7 @@ export function pairBenchmarks(base: BenchSample[], cand: BenchSample[]): BenchP
   for (const b of base) {
     const c = candBy.get(b.name);
     if (!c) continue;
+    const fewest = Math.min(...[b, c].map((x) => (x.measured ? x.samples : Infinity)));
     metrics.push({
       id: `imp_${metrics.length}`,
       name: b.name,
@@ -361,6 +373,7 @@ export function pairBenchmarks(base: BenchSample[], cand: BenchSample[]): BenchP
       candP95: round(c.p95),
       candP99: round(c.p99),
       candRps: round(c.opsPerSec),
+      ...(fewest < MIN_P99_SAMPLES ? { fewSamples: fewest } : {}),
     });
     approx.push(b.approx || c.approx);
   }

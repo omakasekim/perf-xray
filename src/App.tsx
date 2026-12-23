@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   analyzeCiPipeline,
+  buildBenchmarkSvg,
   CI_PRESETS,
   DEMO_BENCHMARKS,
   evaluateBenchmarks,
@@ -107,38 +108,15 @@ export function App() {
       return null;
     }
   }, [sqlRaw]);
+  const maxPlanRows = sqlPlan?.nodes.reduce((max, n) => Math.max(max, n.totalRows ?? n.planRows), 1) ?? 1;
 
   const benchResults = useMemo(() => evaluateBenchmarks(benchItems, thresholdPct), [benchItems, thresholdPct]);
 
-  const xmlEscape = (v: string) => v.replace(/[<>&"']/g, (c) => `&#${c.charCodeAt(0)};`);
-  const buildBenchmarkSvg = () => {
-    const w = 780;
-    const rowH = 68;
-    const h = 76 + benchItems.length * rowH;
-    const maxP99 = Math.max(1e-12, ...benchItems.flatMap((b) => [b.baseP99, b.candP99]));
-    const rows = benchItems.map((b, i) => {
-      const y = 58 + i * rowH;
-      const bw = Math.max(16, (b.baseP99 / maxP99) * 440);
-      const cw = Math.max(16, (b.candP99 / maxP99) * 440);
-      const cmp = benchResults[i];
-      const cFill = cmp.regressed ? '#f43f5e' : '#10b981';
-      return `<g transform="translate(24,${y})">
-        <text x="0" y="14" fill="#e2e8f0" font-family="monospace" font-size="12" font-weight="700">${xmlEscape(b.name)}</text>
-        <rect x="0" y="22" width="${bw.toFixed(1)}" height="12" rx="4" fill="#475569" />
-        <text x="${(bw + 8).toFixed(1)}" y="32" fill="#94a3b8" font-family="monospace" font-size="10">Base p99: ${formatMs(b.baseP99)}</text>
-        <rect x="0" y="38" width="${cw.toFixed(1)}" height="12" rx="4" fill="${cFill}" />
-        <text x="${(cw + 8).toFixed(1)}" y="48" fill="${cFill}" font-family="monospace" font-size="10">Cand p99: ${formatMs(b.candP99)} (${cmp.p99DeltaPct > 0 ? '+' : ''}${cmp.p99DeltaPct}% · ${cmp.rpsSpeedup}x ${throughputUnit === 'req/s' ? 'RPS' : 'ops/s'})</text>
-      </g>`;
-    }).join('\n');
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
-      <rect width="100%" height="100%" fill="#090D16" />
-      <text x="24" y="32" fill="#f8fafc" font-family="sans-serif" font-size="16" font-weight="700">perf-xray — p99 Latency &amp; Throughput Comparison</text>
-      ${rows}
-    </svg>`;
-  };
+  const buildSvg = () => buildBenchmarkSvg(benchItems, benchResults, throughputUnit === 'req/s' ? 'RPS' : 'ops/s');
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const exportChartSvg = () => {
-    const svg = buildBenchmarkSvg();
+    const svg = buildSvg();
     const blob = new Blob([svg], { type: 'image/svg+xml' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -148,8 +126,9 @@ export function App() {
   };
 
   const exportChartPng = () => {
-    const svg = buildBenchmarkSvg();
+    const svg = buildSvg();
     const img = new Image();
+    const pngFailed = () => setExportError('The browser could not draw this chart as PNG (too many benchmarks?). Use SVG.');
     const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }));
     img.onload = () => {
       const c = document.createElement('canvas');
@@ -159,7 +138,8 @@ export function App() {
       if (ctx) {
         ctx.drawImage(img, 0, 0);
         c.toBlob((png) => {
-          if (!png) return;
+          if (!png) return pngFailed();
+          setExportError(null);
           const a = document.createElement('a');
           a.href = URL.createObjectURL(png);
           a.download = 'perf-xray-benchmark.png';
@@ -168,6 +148,10 @@ export function App() {
         });
       }
       URL.revokeObjectURL(url);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      pngFailed();
     };
     img.src = url;
   };
@@ -228,6 +212,7 @@ export function App() {
         </div>
 
         <div className="flex items-center gap-1.5">
+          {exportError && <span role="alert" className="text-[11px] text-rose-300">{exportError}</span>}
           {mode === 'bench' && (
             <>
               <button
@@ -302,6 +287,7 @@ export function App() {
             </div>
 
             <div className="flex gap-3 font-mono text-[11px]">
+              {customCiSteps && <span data-testid="ci-estimate" className="text-sky-300">durations estimated from step types, not measured</span>}
               <span className="text-slate-200">Wall: <strong>{ciAnalysis.totalWallSec}s</strong></span>
               <span className="text-rose-300">{ciAnalysis.cacheMisses} cache miss(es)</span>
               <span className="text-amber-300">Critical path: {ciAnalysis.criticalSec}s</span>
@@ -325,10 +311,17 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    const parsed = parseGithubActionsWorkflow(yamlText);
+                    let parsed: CiStep[];
+                    try {
+                      parsed = parseGithubActionsWorkflow(yamlText);
+                    } catch (err) {
+                      setYamlError((err as Error).message);
+                      return;
+                    }
                     setYamlError(parsed.length > 0 ? null : 'No steps found: expected a top-level `jobs:` map whose jobs have `steps:`.');
                     if (parsed.length > 0) {
                       setCustomCiSteps(parsed);
+                      setCiPresetId('custom');
                       setSelectedStepId(parsed[0].id);
                       setApplyCiOpt(false);
                       setYamlOpen(false);
@@ -449,7 +442,7 @@ export function App() {
             </div>
             {sqlPlan && (
               <div className="flex gap-3 font-mono text-[11px]">
-                <span className="text-amber-300">Exec Time: <strong>{sqlPlan.totalTimeMs}ms</strong></span>
+                <span className="text-amber-300">Exec Time: <strong>{sqlPlan.totalTimeMs === null ? 'n/a' : `${sqlPlan.totalTimeMs}ms`}</strong></span>
                 <span className={sqlPlan.driftAlerts.length ? 'text-rose-400' : 'text-emerald-400'}>
                   {sqlPlan.driftAlerts.length} drift/scan alert(s)
                 </span>
@@ -480,15 +473,19 @@ export function App() {
                 </div>
               ) : (
                 <>
+                  {!sqlPlan.analyzed && (
+                    <div role="note" className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+                      This plan was made without ANALYZE: it holds only estimates, so there are no times, no drift and no index hints.
+                    </div>
+                  )}
                   {/* Animated Row-Volume Node Flow */}
                   <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#090D16] p-4">
                     <div className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                      Execution Tree (Edge &amp; Bar Width = Actual Row Volume)
+                      Execution Tree (Bar Width = {sqlPlan.analyzed ? 'Actual' : 'Estimated'} Row Volume)
                     </div>
                     <div className="space-y-2">
                       {sqlPlan.nodes.map((n) => {
-                        const maxRows = Math.max(1, ...sqlPlan.nodes.map((x) => x.actualRows));
-                        const volPct = Math.max(5, Math.round((n.actualRows / maxRows) * 100));
+                        const volPct = Math.max(5, Math.round(((n.totalRows ?? n.planRows) / maxPlanRows) * 100));
                         return (
                           <div
                             key={n.id}
@@ -502,7 +499,7 @@ export function App() {
                                 {n.nodeType} {n.relation ? <span className="text-sky-300">on {n.relation}</span> : null}
                               </span>
                               <span className="text-amber-300">
-                                {n.actualTimeMs}ms · {n.actualRows.toLocaleString()} rows
+                                {n.actualTimeMs === null ? 'not run' : n.loops === 0 ? 'never executed' : `${n.actualTimeMs}ms${n.loops > 1 ? ` × ${n.loops.toLocaleString()} loops` : ''} · ${n.totalRows!.toLocaleString()} rows`}
                               </span>
                             </div>
                             <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
@@ -512,7 +509,7 @@ export function App() {
                               />
                             </div>
                             <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-slate-400">
-                              <span>est {n.planRows.toLocaleString()} → actual {n.actualRows.toLocaleString()} ({n.driftRatio}x)</span>
+                              <span>est {n.planRows.toLocaleString()} → actual {n.actualRows === null ? 'n/a' : n.actualRows.toLocaleString()}{n.loops > 1 ? ' per loop' : ''}{n.driftRatio === null ? '' : ` (${n.driftRatio}x)`}</span>
                               <span>cost {n.totalCost}</span>
                             </div>
                             {n.warning && (
@@ -707,6 +704,11 @@ export function App() {
                             p95/p99 approx
                           </span>
                         )}
+                        {b.fewSamples !== undefined && (
+                          <span title="With under 100 timings, p99 is close to the slowest run" className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-normal text-amber-300">
+                            p99 from {b.fewSamples} timing{b.fewSamples === 1 ? '' : 's'}
+                          </span>
+                        )}
                       </h2>
                       <span
                         className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
@@ -717,7 +719,7 @@ export function App() {
                               : 'bg-slate-800 text-slate-300'
                         }`}
                       >
-                        {cmp.regressed ? 'REGRESSION' : cmp.improved ? `${cmp.rpsSpeedup}x FASTER` : 'NEUTRAL'} ({cmp.p99DeltaPct > 0 ? '+' : ''}{cmp.p99DeltaPct}% p99)
+                        {cmp.regressed ? 'REGRESSION' : cmp.improved ? 'FASTER' : 'NEUTRAL'} ({cmp.p99DeltaPct > 0 ? '+' : ''}{cmp.p99DeltaPct}% p99)
                       </span>
                     </div>
 

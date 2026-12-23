@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `node src/cli/gate.ts <baseline> <candidate> --threshold 10`: the p99 gate for CI, with an exit code.
+- A p99 that rests on fewer than 100 timings is marked on the page and in the PR table.
+- SQL: `psql` output can be pasted as it is; `Execution Time` and loop counts are shown.
+
+### Fixed
+- Regression gate compared the rounded change: +10.04% passed a 10% threshold. "0.8x FASTER" could appear when p99 fell but throughput did too.
+- Go results: with GOMAXPROCS=1, or `-cpu 1,2`, different benchmarks such as `size-1024` and `size-2048` were pooled into one distribution.
+- SQL index hints did not quote identifiers: mixed-case names gave a broken statement, and a crafted plan could put its own SQL into the hint. Hints were also given for `lower(email)`, `<>` and `OR` filters, which such an index does not serve.
+- SQL: a plan without ANALYZE showed its estimates as actual rows; nodes that never ran or that LIMIT stopped were reported as bad estimates; small drift ratios were shown as 0x; bar widths ignored loops.
+- GitHub Actions import: step lists at the same indentation as `steps:`, files with four-space indentation, and comments after keys were not read. `image@latest` counted as a test, and `with:` values influenced the estimate. Jobs with a cache set up were reported as cache misses.
+- A hostile filter string or a very long pytest-benchmark list froze the page (a list of 120,000 names took 13 s to be refused).
+- Benchmark names with control characters made the SVG invalid and the PNG export do nothing.
+
+### Changed
+- Durations of an imported workflow are labelled as estimates.
+
 ## 1.2.0 - 2026-12-22
 
 ### Added

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.1 - 2027-01-02
+
+### Fixed
+- The CI gate did nothing and exited with 0, as if it had passed, when it was started through a linked folder (`/tmp` on macOS is one).
+- SQL: indexes were proposed that cannot help: for `LIKE '%text%'`, for two columns of the same row (`a = b`), for range and point operators (`<@`, `<<`, `<->`; on a point column the statement even fails), and for filters that keep most of the table. For `LIKE 'text%'` the index now gets `text_pattern_ops`, without which PostgreSQL does not use it in most locales. Checked on PostgreSQL 16: the planner uses every index proposed in the test queries.
+- SQL: false "Row-estimate drift" on `BitmapAnd` and `BitmapOr`, which always report 0 rows, and on scans that `EXISTS`, a semi join or a merge join stops early. Real drift below `ORDER BY ... LIMIT` was passed over, although the sort reads everything.
+- Go results of `go test -bench ./...`: benchmarks of the same name in different packages were pooled into one distribution. They now carry their package.
+- GitHub Actions import: a comment after a step's name or command was shown as part of it.
+
 ## 1.3.0 - 2026-12-24
 
 ### Added

@@ -229,12 +229,15 @@ const GO_LINE = /^(Benchmark\S*)\s+(\d+)\s+(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s+ns\/o
  * one distribution. The `-GOMAXPROCS` suffix (e.g. `-8`) is dropped so runs on different machines match,
  * but only when every line has the same one: Go leaves it out when GOMAXPROCS is 1, and then a number
  * at the end belongs to the name (`BenchmarkX/size-1024`); with `-cpu 1,2` the suffixes tell runs apart.
+ * With `./...`, benchmarks of the same name in several packages get their package in front.
  */
 export function parseGoBench(text: string): BenchSample[] {
-  const runs = new Map<string, number[]>();
+  const runs = new Map<string, { pkg: string; name: string; times: number[] }>();
+  let pkg = '';
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   lines.forEach((raw, i) => {
     const line = raw.trim();
+    if (line.startsWith('pkg: ')) pkg = line.slice(5).trim();
     if (!line.startsWith('Benchmark')) return;
     // `go test -v` prints the bare name before the result line.
     if (!/\s/.test(line)) return;
@@ -244,14 +247,18 @@ export function parseGoBench(text: string): BenchSample[] {
     const nsPerOp = Number(m![3]);
     if (!(nsPerOp > 0) || !Number.isFinite(nsPerOp)) fail(`Line ${i + 1}: ns/op must be greater than 0.`);
     if (Number(m![2]) <= 0) fail(`Line ${i + 1}: iteration count must be greater than 0.`);
-    const list = runs.get(name) ?? [];
-    list.push(nsPerOp / 1e6);
-    runs.set(name, list);
+    const key = `${pkg}\n${name}`;
+    const run = runs.get(key) ?? { pkg, name, times: [] };
+    run.times.push(nsPerOp / 1e6);
+    runs.set(key, run);
   });
   if (runs.size === 0) fail('No "BenchmarkXxx  N  T ns/op" lines found in the Go benchmark output.');
-  const suffixes = new Set([...runs.keys()].map((n) => /-\d+$/.exec(n)?.[0] ?? ''));
+  const all = [...runs.values()];
+  const suffixes = new Set(all.map((r) => /-\d+$/.exec(r.name)?.[0] ?? ''));
   const cut = suffixes.size === 1 ? [...suffixes][0].length : 0;
-  return uniqueNames([...runs].map(([name, times]) => fromTimings(name.slice(0, name.length - cut), times)), 'go');
+  const packages = new Map<string, number>();
+  for (const r of all) packages.set(r.name, (packages.get(r.name) ?? 0) + 1);
+  return uniqueNames(all.map((r) => fromTimings(`${packages.get(r.name)! > 1 && r.pkg ? `${r.pkg}.` : ''}${r.name.slice(0, r.name.length - cut)}`, r.times)), 'go');
 }
 
 function splitCsvLine(line: string, lineNo: number): string[] {

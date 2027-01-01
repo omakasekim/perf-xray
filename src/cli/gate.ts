@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { pairBenchmarks, parseBenchmarkResults } from '../core/benchImport.ts';
 import { evaluateBenchmarks, formatBenchmarkPrComment } from '../core/perfEngine.ts';
@@ -45,4 +45,5 @@ export function runGate(argv: string[], print: (s: string) => void = console.log
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = runGate(process.argv.slice(2));
+// Node gives the real path here and the typed one in argv: through a linked folder they differ.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) process.exitCode = runGate(process.argv.slice(2));

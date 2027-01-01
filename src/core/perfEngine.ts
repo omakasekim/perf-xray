@@ -180,28 +180,47 @@ export interface SqlPlanResult {
   indexHints: string[];
 }
 
+/** A column that an index could serve, and whether the filter is a LIKE pattern with a fixed beginning. */
+export interface IndexCandidate {
+  column: string;
+  prefixPattern: boolean;
+}
+
 /**
  * Picks an index candidate column from a PostgreSQL plan `Filter` string such as
  * `(org_id = 42)` or `((status)::text = 'paid'::text)`. Equality predicates are
  * preferred over range predicates. Returns undefined when a plain index on one
- * column would not serve the filter: expressions (`lower(email)`), `<>`, or `OR`.
+ * column would not serve the filter: expressions (`lower(email)`), `<>`, `OR`,
+ * two columns of the same row, LIKE patterns with an open beginning, and
+ * operators of ranges, points and JSON.
  */
-export function extractFilterColumn(filter: string): string | undefined {
+export function extractIndexCandidate(filter: string): IndexCandidate | undefined {
   if (filter.length > 10_000) return undefined;
+  const literals: string[] = [];
   const bare = filter
-    .replace(/'(?:[^']|'')*'/g, "''")
+    .replace(/'((?:[^']|'')*)'/g, (_, text: string) => `'${literals.push(text) - 1}'`)
     .replace(/::"?[a-z_]\w*"?(?: varying| precision)?(?:\(\d+(?:,\d+)?\))?(?: with(?:out)? time zone)?(?:\[\])*/gi, '');
   if (/\bOR\b/.test(bare)) return undefined;
-  // A column on its own, or in parentheses that are not a function call; an alias in front is dropped.
-  const re = /(?:(?<![\w"])\((?:\w+\.)?("[^"]+"|[a-z_]\w*)\)|(?<![\w".])(?:\w+\.)?("[^"]+"|[a-z_]\w*))\s?(=|<=|>=|<(?!>)|>|~~(?!\*))/gi;
-  let firstRange: string | undefined;
+  // A column on its own, or in parentheses that are not a function call; the alias in front is kept apart.
+  // PostgreSQL writes a space after every operator, which tells "<" from "<@", "<<" and "<->".
+  const re = /(?:(?<![\w"])\((?:(\w+)\.)?("[^"]+"|[a-z_]\w*)\)|(?<![\w".])(?:(\w+)\.)?("[^"]+"|[a-z_]\w*))\s?(=|<=|>=|<|>|~~)\s/gi;
+  let fallback: IndexCandidate | undefined;
   for (const m of bare.matchAll(re)) {
-    const col = (m[1] ?? m[2]).replace(/^"|"$/g, '');
-    if (m[3] === '=') return col;
-    firstRange ??= col;
+    const column = (m[2] ?? m[4]).replace(/^"|"$/g, '');
+    const right = bare.slice(m.index + m[0].length, m.index + m[0].length + 200);
+    const other = /^\(*(?:(\w+)\.)?("[^"]+"|[a-z_]\w*)(?![\w.]*\s?\()/i.exec(right);
+    const isColumn = other !== null && !/^(?:true|false|null|any|all|array|session_user|user|current_\w+|localtime(?:stamp)?)$/i.test(other[2]);
+    if (isColumn && other[1] === (m[1] ?? m[3])) continue;
+    if (m[5] === '~~') {
+      const pattern = /^\(*'(\d+)'/.exec(right);
+      if (pattern && !/^(?:[%_]|$)/.test(literals[Number(pattern[1])])) fallback ??= { column, prefixPattern: true };
+    } else if (m[5] === '=') return { column, prefixPattern: false };
+    else fallback ??= { column, prefixPattern: false };
   }
-  return firstRange;
+  return fallback;
 }
+
+export const extractFilterColumn = (filter: string): string | undefined => extractIndexCandidate(filter)?.column;
 
 // Reserved words that people do use as table or column names.
 const RESERVED = new Set(['all', 'analyse', 'analyze', 'array', 'case', 'check', 'column', 'constraint', 'default', 'desc', 'end', 'from', 'grant', 'group', 'in', 'limit', 'not', 'offset', 'on', 'order', 'primary', 'references', 'select', 'table', 'then', 'to', 'union', 'unique', 'user', 'using', 'when', 'where', 'window', 'with']);
@@ -226,7 +245,8 @@ export function parseSqlExplainJson(raw: string): SqlPlanResult {
   const analyzed = typeof rootPlan['Actual Rows'] === 'number' || typeof rootPlan['Actual Loops'] === 'number';
   const nodes: SqlPlanNode[] = [];
 
-  const walk = (p: Record<string, unknown>, parentId: string | null, depth: number, underLimit: boolean) => {
+  // `partial`: something above may stop this node before it has returned all its rows.
+  const walk = (p: Record<string, unknown>, parentId: string | null, depth: number, partial: boolean) => {
     const id = `q_${nodes.length}`;
     const nodeType = String(p['Node Type'] ?? 'Unknown');
     const relation = typeof p['Relation Name'] === 'string' ? p['Relation Name'] : undefined;
@@ -234,21 +254,27 @@ export function parseSqlExplainJson(raw: string): SqlPlanResult {
     const loops = finite(p['Actual Loops'], 1);
     const actualRows = analyzed ? finite(p['Actual Rows'], 0) : null;
     const totalRows = actualRows === null ? null : Math.round(actualRows * loops);
-    const ratio = actualRows === null || loops === 0 ? null : Math.max(actualRows, 1) / Math.max(planRows, 1);
+    // PostgreSQL always reports 0 rows for these two: they build a bitmap and return no rows.
+    const countsRows = nodeType !== 'BitmapAnd' && nodeType !== 'BitmapOr';
+    const ratio = actualRows === null || loops === 0 || !countsRows ? null : Math.max(actualRows, 1) / Math.max(planRows, 1);
 
     let warning: string | undefined;
     let indexHint: string | undefined;
-    // Rows below the estimate are expected where LIMIT stops the scan early.
-    if (ratio !== null && (ratio >= 8 || (ratio <= 0.12 && !underLimit))) {
+    // Rows below the estimate are expected where LIMIT, EXISTS or a join stops the scan early.
+    if (ratio !== null && (ratio >= 8 || (ratio <= 0.12 && !partial))) {
       warning = `Row-estimate drift (${planRows.toLocaleString()} est vs ${actualRows!.toLocaleString()} actual — ${Number(ratio.toPrecision(3))}x). Run ANALYZE ${relation ?? 'on the tables below this node'}.`;
     }
     // "Actual Rows" is per loop and counts only rows that passed the filter; a selective
     // filter on a big table (few rows out, millions removed) is the classic missing index.
-    const rowsScanned = Math.round(((actualRows ?? 0) + finite(p['Rows Removed by Filter'], 0)) * loops);
+    const removed = finite(p['Rows Removed by Filter'], 0);
+    const rowsScanned = Math.round(((actualRows ?? 0) + removed) * loops);
+    // When the filter keeps most rows, reading the whole table is the faster way.
+    const selective = typeof p['Rows Removed by Filter'] !== 'number' || (actualRows ?? 0) <= removed;
     if (nodeType === 'Seq Scan' && rowsScanned >= 5000 && relation) {
-      const col = extractFilterColumn(typeof p['Filter'] === 'string' ? p['Filter'] : '');
+      const candidate = selective ? extractIndexCandidate(typeof p['Filter'] === 'string' ? p['Filter'] : '') : undefined;
       const table = `${typeof p['Schema'] === 'string' ? `${sqlIdent(p['Schema'])}.` : ''}${sqlIdent(relation)}`;
-      if (col) indexHint = `CREATE INDEX CONCURRENTLY ${sqlIdent(`idx_${relation}_${col}`)} ON ${table} (${sqlIdent(col)});`;
+      // Outside the C locale only text_pattern_ops makes an index usable for LIKE.
+      if (candidate) indexHint = `CREATE INDEX CONCURRENTLY ${sqlIdent(`idx_${relation}_${candidate.column}`)} ON ${table} (${sqlIdent(candidate.column)}${candidate.prefixPattern ? ' text_pattern_ops' : ''});`;
       warning = warning ?? `Full Sequential Scan reading ${rowsScanned.toLocaleString()} rows on "${relation}".`;
     }
     if (nodeType === 'Sort' && (totalRows ?? 0) >= 10000) {
@@ -273,7 +299,14 @@ export function parseSqlExplainJson(raw: string): SqlPlanResult {
     });
 
     const children = Array.isArray(p['Plans']) ? p['Plans'].filter(isObj) : [];
-    for (const child of children) walk(child, id, depth + 1, underLimit || nodeType === 'Limit');
+    // These read all of their input before they return the first row.
+    const readsAll = /^(?:Sort|Hash|ModifyTable|BitmapAnd|BitmapOr|Bitmap Heap Scan)$/.test(nodeType) || (/^(?:Aggregate|SetOp)$/.test(nodeType) && p['Strategy'] !== 'Sorted');
+    for (const child of children) {
+      const role = child['Parent Relationship'];
+      // EXISTS and scalar subqueries take one row; so does a join that needs at most one match.
+      const oneRow = role === 'InitPlan' || role === 'SubPlan' || (nodeType === 'Nested Loop' && role === 'Inner' && (p['Inner Unique'] === true || /^(?:Semi|Anti)$/.test(String(p['Join Type']))));
+      walk(child, id, depth + 1, nodeType === 'Limit' || nodeType === 'Merge Join' || oneRow || (partial && !readsAll));
+    }
   };
 
   walk(rootPlan, null, 0, false);
@@ -531,7 +564,8 @@ export function parseGithubActionsWorkflow(yaml: string): CiStep[] {
     if (step.textKey) step.text += `\n${content}`;
     const key = isStepKey ? /^(name|run|uses|id):\s*(.*)$/.exec(content) : null;
     if (key && !(key[1] in step.keys)) {
-      let value = key[2].replace(/^['"]|['"]$/g, '');
+      const quoted = /^(['"])(.*?)\1\s*(?:#.*)?$/.exec(key[2]);
+      let value = quoted ? quoted[2] : withoutComment(key[2]);
       if (/^[|>][+-]?$/.test(value)) {
         // YAML block scalar (`run: |`): use the first line of the script as the label.
         let next = lineIdx + 1;
